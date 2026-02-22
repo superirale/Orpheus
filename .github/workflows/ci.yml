@@ -111,6 +111,41 @@ jobs:
             exit 1
           fi
 
+  build-web:
+    name: Build (WebAssembly / Emscripten)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Emscripten SDK
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: latest
+
+      - name: Configure CMake for Emscripten
+        run: |
+          emcmake cmake -B build-web \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DORPHEUS_BUILD_TESTS=OFF \
+            -DORPHEUS_BUILD_EXAMPLES=OFF \
+            -DORPHEUS_USE_SYSTEM_SOLOUD=OFF
+
+      - name: Build
+        run: cmake --build build-web --parallel
+
+      - name: Verify library built
+        run: |
+          if [ -f "build-web/liborpheus.a" ]; then
+            echo "WebAssembly library built successfully"
+            ls -lh build-web/liborpheus.a
+          else
+            echo "Error: WebAssembly library not found"
+            ls -la build-web/ || true
+            exit 1
+          fi
+
   static-analysis:
     name: Static Analysis
     runs-on: ubuntu-latest

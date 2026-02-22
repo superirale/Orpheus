@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Orpheus Audio Engine — Web Demo</title>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
+
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg:        #0d0d14;
+      --surface:   #16161f;
+      --surface2:  #1e1e2e;
+      --border:    #2a2a3e;
+      --accent:    #7c6cf6;
+      --accent2:   #a78bfa;
+      --green:     #4ade80;
+      --amber:     #fbbf24;
+      --red:       #f87171;
+      --text:      #e2e2f0;
+      --muted:     #6e6e8a;
+      --radius:    12px;
+    }
+
+    body {
+      font-family: 'Inter', sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 32px 16px 64px;
+    }
+
+    /* ---------- Header ---------- */
+    header {
+      text-align: center;
+      margin-bottom: 40px;
+    }
+    header h1 {
+      font-size: clamp(1.8rem, 4vw, 2.8rem);
+      font-weight: 700;
+      background: linear-gradient(135deg, var(--accent), var(--accent2));
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      background-clip: text;
+      letter-spacing: -0.5px;
+    }
+    header p {
+      color: var(--muted);
+      margin-top: 8px;
+      font-size: 0.95rem;
+    }
+
+    /* ---------- Status badge ---------- */
+    #status-bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 8px 20px;
+      margin-bottom: 36px;
+      font-size: 0.85rem;
+    }
+    .dot {
+      width: 8px; height: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+      transition: background 0.4s;
+    }
+    .dot.ready  { background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .dot.error  { background: var(--red);   box-shadow: 0 0 8px var(--red);   }
+
+    /* ---------- Main grid ---------- */
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 20px;
+      width: 100%;
+      max-width: 900px;
+    }
+
+    /* ---------- Cards ---------- */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      transition: border-color 0.2s;
+    }
+    .card:hover { border-color: var(--accent); }
+    .card h2 {
+      font-size: 0.8rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 1px;
+      color: var(--muted);
+    }
+
+    /* ---------- Buttons ---------- */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      border: none;
+      border-radius: 8px;
+      padding: 10px 18px;
+      font-size: 0.88rem;
+      font-weight: 500;
+      font-family: inherit;
+      cursor: pointer;
+      transition: opacity 0.15s, transform 0.1s, box-shadow 0.15s;
+    }
+    .btn:active { transform: scale(0.97); }
+    .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    .btn-primary {
+      background: linear-gradient(135deg, var(--accent), #6d5df0);
+      color: #fff;
+      box-shadow: 0 4px 16px rgba(124,108,246,0.35);
+    }
+    .btn-primary:hover:not(:disabled) { opacity: 0.88; }
+
+    .btn-ghost {
+      background: var(--surface2);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn-ghost:hover:not(:disabled) { border-color: var(--accent); color: var(--accent2); }
+
+    .btn-danger {
+      background: rgba(248,113,113,0.12);
+      color: var(--red);
+      border: 1px solid rgba(248,113,113,0.25);
+    }
+    .btn-danger:hover:not(:disabled) { background: rgba(248,113,113,0.22); }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    /* ---------- Sliders ---------- */
+    .slider-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .slider-label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+    input[type=range] {
+      -webkit-appearance: none;
+      width: 100%;
+      height: 4px;
+      border-radius: 2px;
+      background: var(--border);
+      outline: none;
+      cursor: pointer;
+    }
+    input[type=range]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 16px; height: 16px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 6px rgba(124,108,246,0.5);
+      cursor: pointer;
+      transition: transform 0.1s;
+    }
+    input[type=range]::-webkit-slider-thumb:active { transform: scale(1.2); }
+
+    /* ---------- Listener visualiser ---------- */
+    #vis-container {
+      grid-column: 1 / -1;
+    }
+    #vis {
+      width: 100%;
+      height: 80px;
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      position: relative;
+      overflow: hidden;
+    }
+    #vis-track {
+      position: absolute;
+      top: 50%; left: 0; right: 0;
+      height: 2px;
+      background: var(--border);
+      transform: translateY(-50%);
+    }
+    #vis-listener {
+      position: absolute;
+      top: 50%;
+      width: 16px; height: 16px;
+      border-radius: 50%;
+      background: var(--accent);
+      transform: translate(-50%, -50%);
+      box-shadow: 0 0 12px var(--accent);
+      left: 50%;
+      transition: left 0.1s linear;
+    }
+    .vis-label-l, .vis-label-r {
+      position: absolute;
+      top: 50%;
+      transform: translateY(-50%);
+      font-size: 0.7rem;
+      color: var(--muted);
+    }
+    .vis-label-l { left: 12px; }
+    .vis-label-r { right: 12px; }
+
+    /* ---------- Console ---------- */
+    #console {
+      grid-column: 1 / -1;
+      background: #0a0a10;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      font-family: 'Courier New', monospace;
+      font-size: 0.78rem;
+      color: #a0ffb0;
+      max-height: 160px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    /* ---------- Loading overlay ---------- */
+    #loading {
+      position: fixed;
+      inset: 0;
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 20px;
+      z-index: 100;
+      transition: opacity 0.4s;
+    }
+    #loading.hidden { opacity: 0; pointer-events: none; }
+    .spinner {
+      width: 48px; height: 48px;
+      border: 3px solid var(--border);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.9s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    #loading p { color: var(--muted); font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+
+<!-- Loading overlay (shown while WASM loads) -->
+<div id="loading">
+  <div class="spinner"></div>
+  <p>Loading Orpheus WASM…</p>
+</div>
+
+<header>
+  <h1>🎵 Orpheus Audio Engine</h1>
+  <p>WebAssembly Demo — running entirely in your browser</p>
+</header>
+
+<!-- Status -->
+<div id="status-bar">
+  <div class="dot" id="status-dot"></div>
+  <span id="status-text">WASM loading…</span>
+</div>
+
+<div class="grid">
+
+  <!-- Start / Stop -->
+  <div class="card">
+    <h2>Engine Control</h2>
+    <button class="btn btn-primary" id="btn-start" onclick="startEngine()" disabled>
+      ▶ Start Engine
+    </button>
+    <button class="btn btn-danger" onclick="stopAll()" disabled id="btn-stop">
+      ■ Stop All
+    </button>
+    <p style="font-size:0.78rem;color:var(--muted);">
+      Browser requires a click to unlock audio.
+    </p>
+  </div>
+
+  <!-- Playback -->
+  <div class="card">
+    <h2>Playback</h2>
+    <div class="btn-row">
+      <button class="btn btn-ghost audio-btn" onclick="playMusic()">🎵 Music</button>
+      <button class="btn btn-ghost audio-btn" onclick="playWaterfall()">💧 Waterfall</button>
+      <button class="btn btn-ghost audio-btn" onclick="playCave()">🪨 Cave</button>
+      <button class="btn btn-ghost audio-btn" onclick="playSfx()">⚡ SFX</button>
+    </div>
+  </div>
+
+  <!-- Bus volumes -->
+  <div class="card">
+    <h2>Bus Volumes</h2>
+    <div class="slider-group">
+      <div class="slider-label"><span>Music Bus</span><span id="music-vol-val">70%</span></div>
+      <input type="range" id="music-vol" min="0" max="100" value="70"
+             oninput="setMusicVol(this.value)" disabled />
+    </div>
+    <div class="slider-group">
+      <div class="slider-label"><span>SFX Bus</span><span id="sfx-vol-val">100%</span></div>
+      <input type="range" id="sfx-vol" min="0" max="100" value="100"
+             oninput="setSfxVol(this.value)" disabled />
+    </div>
+  </div>
+
+  <!-- Snapshots -->
+  <div class="card">
+    <h2>Mix Snapshots</h2>
+    <div class="btn-row">
+      <button class="btn btn-ghost audio-btn" onclick="applyUnderwater()">🌊 Underwater</button>
+      <button class="btn btn-ghost audio-btn" onclick="applyAbove()">☀️ Above Water</button>
+    </div>
+    <p style="font-size:0.78rem;color:var(--muted);">
+      Crossfades bus volumes over 0.5 s.
+    </p>
+  </div>
+
+  <!-- 3D listener visualiser — full width -->
+  <div class="card" id="vis-container">
+    <h2>3D Listener Position (auto-oscillating)</h2>
+    <div id="vis">
+      <div id="vis-track"></div>
+      <div class="vis-label-l">Cave ◀</div>
+      <div class="vis-label-r">▶ Waterfall</div>
+      <div id="vis-listener"></div>
+    </div>
+  </div>
+
+  <!-- Console -->
+  <div class="card" style="grid-column:1/-1; padding:0; overflow:hidden;">
+    <h2 style="padding:14px 16px 0;">Console</h2>
+    <pre id="console">Waiting for WASM…
+</pre>
+  </div>
+
+</div><!-- /grid -->
+
+<!-- Emscripten runtime — injected by emcc (do not rename this placeholder) -->
+{{{ SCRIPT }}}
+
+<script>
+  // ── Helpers ──────────────────────────────────────────────────────────────
+  const log = (msg) => {
+    const c = document.getElementById('console');
+    c.textContent += msg + '\n';
+    c.scrollTop = c.scrollHeight;
+  };
+
+  const setStatus = (text, state) => {
+    document.getElementById('status-text').textContent = text;
+    const dot = document.getElementById('status-dot');
+    dot.className = 'dot ' + (state || '');
+  };
+
+  const enableAudioControls = (on) => {
+    document.querySelectorAll('.audio-btn').forEach(b => b.disabled = !on);
+    document.getElementById('btn-stop').disabled   = !on;
+    document.getElementById('music-vol').disabled  = !on;
+    document.getElementById('sfx-vol').disabled    = !on;
+  };
+
+  // ── Emscripten module callbacks ───────────────────────────────────────────
+  // Module is defined by Emscripten's injected script before our code runs.
+  // We hook into it via the onRuntimeInitialized property.
+  if (typeof Module === 'undefined') { window.Module = {}; }
+  Module['onRuntimeInitialized'] = function () {
+    document.getElementById('loading').classList.add('hidden');
+    document.getElementById('btn-start').disabled = false;
+    setStatus('WASM ready — click Start Engine', '');
+    log('[WASM] Runtime initialized (Emscripten 5.x)');
+  };
+  Module['print']    = (t) => { log('[stdout] ' + t); };
+  Module['printErr'] = (t) => { log('[stderr] ' + t); };
+
+  // ── Listener visualiser ───────────────────────────────────────────────────
+  setInterval(() => {
+    if (typeof _orpheus_get_listener_x !== 'function') return;
+    const x = _orpheus_get_listener_x();   // range ~ -10 .. +10
+    const pct = ((x / 20) + 0.5) * 100;   // map to 0-100%
+    document.getElementById('vis-listener').style.left = pct.toFixed(1) + '%';
+  }, 80);
+
+  // ── Button handlers ───────────────────────────────────────────────────────
+  function startEngine() {
+    const r = _orpheus_init();
+    if (r !== 0) {
+      setStatus('Init failed', 'error');
+      log('[UI] orpheus_init() returned error: ' + r);
+      return;
+    }
+    setStatus('AudioWorklet initializing…', '');
+    log('[UI] AudioWorklet init chain started — polling for ready…');
+
+    // Poll orpheus_is_ready() until the audio worklet thread comes live.
+    // Returns: 0 = pending, 1 = ready, -1 = failed
+    const pollReady = setInterval(() => {
+      const s = _orpheus_is_ready();
+      if (s === 1) {
+        clearInterval(pollReady);
+        setStatus('Engine running (AudioWorklet)', 'ready');
+        document.getElementById('btn-start').disabled = true;
+        enableAudioControls(true);
+        log('[UI] AudioWorklet backend ready ✓');
+        // Sync slider positions → actual bus volumes immediately
+        setMusicVol(document.getElementById('music-vol').value);
+        setSfxVol(document.getElementById('sfx-vol').value);
+      } else if (s === -1) {
+        clearInterval(pollReady);
+        setStatus('AudioWorklet init failed', 'error');
+        log('[UI] AudioWorklet backend failed to initialise');
+      }
+    }, 100);
+  }
+
+  function playMusic()     { _orpheus_play_music();     log('[UI] Playing music'); }
+  function playWaterfall() { _orpheus_play_waterfall(); log('[UI] Playing waterfall (right)'); }
+  function playCave()      { _orpheus_play_cave();      log('[UI] Playing cave (left)'); }
+  function playSfx()       { _orpheus_play_sfx();       log('[UI] Playing SFX'); }
+
+  // Module.ccall is required for C float parameters — direct _fn(val) calls do
+  // not marshal JS numbers to WASM f32 correctly without a type signature.
+  function setMusicVol(v) {
+    document.getElementById('music-vol-val').textContent = v + '%';
+    Module.ccall('orpheus_set_music_volume', null, ['number'], [+v / 100]);
+  }
+  function setSfxVol(v) {
+    document.getElementById('sfx-vol-val').textContent = v + '%';
+    Module.ccall('orpheus_set_sfx_volume', null, ['number'], [+v / 100]);
+  }
+
+  function applyUnderwater() { _orpheus_apply_underwater(); log('[UI] Applying Underwater snapshot'); }
+  function applyAbove()      { _orpheus_apply_above();      log('[UI] Applying Above snapshot'); }
+
+  function stopAll() {
+    _orpheus_stop_all();
+    setStatus('Stopped', '');
+    enableAudioControls(false);
+    document.getElementById('btn-start').disabled = false;
+    log('[UI] Engine stopped');
+  }
+</script>
+</body>
+</html>

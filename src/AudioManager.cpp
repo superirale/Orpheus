@@ -18,6 +18,17 @@
 #include <random>
 #include <unordered_map>
 
+#ifdef __EMSCRIPTEN__
+// Forward-declare the AudioWorklet backend at global scope so it gets the
+// correct SoLoud:: linkage name (declaring inside namespace Orpheus would
+// mangle to Orpheus:: which doesn't match the symbol in the backend .o).
+namespace SoLoud {
+extern result emscripten_audioworklet_init_async(Soloud *, unsigned int,
+                                                 unsigned int, unsigned int,
+                                                 unsigned int);
+} // namespace SoLoud
+#endif
+
 namespace Orpheus {
 
 // Thread-local random engine for randomization
@@ -106,6 +117,55 @@ AudioManager &AudioManager::operator=(AudioManager &&) noexcept = default;
 
 Status AudioManager::Init() {
   ORPHEUS_DEBUG("Initializing SoLoud engine");
+
+#ifdef __EMSCRIPTEN__
+  // ── Web: use the custom AudioWorklet backend (async) ─────────────────────
+  //
+  // SoLoud requires postinit_internal() to be called BEFORE buses are played
+  // into the engine (it sizes mVoice, mScratch etc.).  We call it here with
+  // the standard WebAudio parameters (44100 / 128-sample quantum) so that
+  // CreateBus() gets valid voice handles.  The audio thread will call
+  // postinit_internal() again once the real AudioContext sample rate is known
+  // — at that point no voices are active so it's safe to re-init.
+  {
+    constexpr unsigned int kWebAudioQuantum = 128;
+    pImpl->engine.postinit_internal(44100, kWebAudioQuantum, 0, 2);
+  }
+
+  namespace em = SoLoud; // alias for readability below
+
+  // InitSubsystems and buses can now run safely (mVoice is sized).
+  pImpl->InitSubsystems();
+  CreateBus("Master");
+  CreateBus("SFX");
+  CreateBus("Music");
+  pImpl->event.SetBusRouter([this](AudioHandle h, const std::string &busName) {
+    if (pImpl->buses.count(busName)) {
+      pImpl->buses[busName]->AddHandle(pImpl->GetEngineHandle(), h);
+    }
+  });
+  pImpl->engine.setGlobalFilter(0, pImpl->hdrFilter.get());
+
+  // Kick off async AudioWorklet chain.
+  // The backend signals completion by writing to the shared g_initialized
+  // atomic (orpheus_mark_ready / orpheus_mark_failed).
+  SoLoud::result r = SoLoud::emscripten_audioworklet_init_async(
+      &pImpl->engine,
+      0,     // flags
+      44100, // preferred sample rate (context may override)
+      128,   // buffer size
+      2);    // stereo
+
+  if (r != SoLoud::SO_NO_ERROR) {
+    return Error(ErrorCode::EngineInitFailed,
+                 "AudioWorklet async init failed: " + std::to_string(r));
+  }
+
+  ORPHEUS_INFO("Orpheus async web init started (AudioWorklet)");
+  return Ok();
+
+#else
+  // ── Native: synchronous init via default SoLoud backend ──────────────────
   SoLoud::result r = pImpl->engine.init();
   if (r != SoLoud::SO_NO_ERROR) {
     ORPHEUS_ERROR("SoLoud init failed with code: " << r);
@@ -133,6 +193,7 @@ Status AudioManager::Init() {
 
   ORPHEUS_INFO("Orpheus audio engine initialized");
   return Ok();
+#endif
 }
 
 void AudioManager::Shutdown() {

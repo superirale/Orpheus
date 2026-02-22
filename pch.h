@@ -16,9 +16,13 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#ifndef __EMSCRIPTEN__
+// std::thread and std::mutex require -sPTHREAD on Emscripten, which we don't
+// enable at the library level. Guards removed if threading is added later.
 #include <mutex>
-#include <string>
 #include <thread>
+#endif
+#include <string>
 #include <unordered_map>
 #include <vector>
 
