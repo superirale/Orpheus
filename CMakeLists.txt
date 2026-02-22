@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(Orpheus 
-    VERSION 0.0.6 
+    VERSION 0.0.8 
     DESCRIPTION "Audio management library built on SoLoud"
     LANGUAGES C CXX
 )
@@ -108,7 +108,17 @@ if(NOT SOLOUD_FOUND_SYSTEM AND NOT soloud_FOUND)
     set(SOLOUD_BACKEND_WASAPI OFF CACHE BOOL "" FORCE)
     
     # Check platform and adjust backends
-    if(ANDROID)
+    if(EMSCRIPTEN)
+        # Web: miniaudio only (v0.9.10 has basic WebAudio support;
+        #      modern miniaudio is fetched below to replace it)
+        set(SOLOUD_BACKEND_COREAUDIO OFF CACHE BOOL "" FORCE)
+        set(SOLOUD_BACKEND_ALSA     OFF CACHE BOOL "" FORCE)
+        set(SOLOUD_BACKEND_OPENSLES OFF CACHE BOOL "" FORCE)
+        set(SOLOUD_BACKEND_WASAPI   OFF CACHE BOOL "" FORCE)
+        set(SOLOUD_BACKEND_WINMM    OFF CACHE BOOL "" FORCE)
+        set(SOLOUD_BACKEND_XAUDIO2  OFF CACHE BOOL "" FORCE)
+        set(SOLOUD_BACKEND_MINIAUDIO ON CACHE BOOL "" FORCE)
+    elseif(ANDROID)
         set(SOLOUD_BACKEND_COREAUDIO OFF CACHE BOOL "" FORCE)
         set(SOLOUD_BACKEND_MINIAUDIO OFF CACHE BOOL "" FORCE)
         set(SOLOUD_BACKEND_OPENSLES ON CACHE BOOL "" FORCE)
@@ -141,7 +151,10 @@ if(NOT SOLOUD_FOUND_SYSTEM AND NOT soloud_FOUND)
         
         # Backend sources based on platform
         set(SOLOUD_BACKEND_SOURCES "")
-        if(APPLE)
+        if(EMSCRIPTEN)
+            # Web: miniaudio backend only
+            file(GLOB SOLOUD_BACKEND_SOURCES "${SOLOUD_SRC_DIR}/backend/miniaudio/*.cpp")
+        elseif(APPLE)
             file(GLOB SOLOUD_BACKEND_SOURCES "${SOLOUD_SRC_DIR}/backend/coreaudio/*.cpp")
         elseif(WIN32)
             file(GLOB SOLOUD_BACKEND_SOURCES "${SOLOUD_SRC_DIR}/backend/wasapi/*.cpp")
@@ -154,8 +167,8 @@ if(NOT SOLOUD_FOUND_SYSTEM AND NOT soloud_FOUND)
             endif()
         endif()
         
-        # Add miniaudio backend as fallback (not on Android)
-        if(NOT ANDROID)
+        # Add miniaudio backend as fallback (not on Android, not on Emscripten where it's the primary)
+        if(NOT ANDROID AND NOT EMSCRIPTEN)
             file(GLOB SOLOUD_MINIAUDIO_SOURCES "${SOLOUD_SRC_DIR}/backend/miniaudio/*.cpp")
             list(APPEND SOLOUD_BACKEND_SOURCES ${SOLOUD_MINIAUDIO_SOURCES})
         endif()
@@ -173,9 +186,35 @@ if(NOT SOLOUD_FOUND_SYSTEM AND NOT soloud_FOUND)
                 $<BUILD_INTERFACE:${SOLOUD_INCLUDE_DIR}>
                 $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/soloud>
         )
-        
+
+        # ---------------------------------------------------------------------
+        # Emscripten: fetch modern miniaudio (v0.11.21) to replace the old
+        # v0.9.10 embedded in SoLoud, which lacks AudioWorklet support.
+        # ---------------------------------------------------------------------
+        if(EMSCRIPTEN)
+            FetchContent_Declare(
+                miniaudio_modern
+                GIT_REPOSITORY https://github.com/mackron/miniaudio.git
+                GIT_TAG        0.11.21
+                GIT_SHALLOW    TRUE
+            )
+            FetchContent_MakeAvailable(miniaudio_modern)
+            # Prepend so soloud_miniaudio.cpp picks up the new miniaudio.h
+            # before the old one bundled in SoLoud's include dir.
+            target_include_directories(soloud_fetched BEFORE PRIVATE
+                ${miniaudio_modern_SOURCE_DIR}
+            )
+            target_compile_definitions(soloud_fetched PRIVATE
+                WITH_MINIAUDIO
+                MA_ENABLE_AUDIO_WORKLETS
+            )
+        endif()
+
         # Platform-specific definitions and links
-        if(APPLE)
+        if(EMSCRIPTEN)
+            # Nothing extra to link - WebAudio is provided by the browser
+            # Linker flags are set on the orpheus target below
+        elseif(APPLE)
             target_compile_definitions(soloud_fetched PRIVATE WITH_COREAUDIO WITH_MINIAUDIO)
             find_library(COREAUDIO_FRAMEWORK CoreAudio)
             find_library(AUDIOTOOLBOX_FRAMEWORK AudioToolbox)
@@ -270,6 +309,30 @@ else()
     target_link_libraries(orpheus PRIVATE ${SOLOUD_LIBRARIES})
 endif()
 
+# -----------------------------------------------------------------------------
+# Emscripten-specific settings (library-level)
+# -----------------------------------------------------------------------------
+if(EMSCRIPTEN)
+    # PCH is not reliably supported by Emscripten
+    set(ORPHEUS_USE_PCH OFF)
+    # Tests and examples require a browser runtime to run audio
+    set(ORPHEUS_BUILD_TESTS    OFF)
+    set(ORPHEUS_BUILD_EXAMPLES OFF)
+    message(STATUS "Emscripten build: PCH/tests/examples disabled")
+    message(STATUS "  AudioWorklet linker flags are set on orpheus_web executable")
+
+    # -sWASM_WORKERS=1 / -sAUDIO_WORKLET=1 forces --shared-memory at link time.
+    # Every .o that gets linked must declare atomics+bulk-memory support or
+    # wasm-ld will reject it even if the object itself never uses atomics.
+    # These flags are safe for single-threaded code — they only enable
+    # the WebAssembly extensions at the ISA level.
+    target_compile_options(orpheus PRIVATE -matomics -mbulk-memory)
+    if(SOLOUD_FETCHED)
+        target_compile_options(soloud_fetched PRIVATE -matomics -mbulk-memory)
+    endif()
+endif()
+
+
 # Precompiled headers
 if(ORPHEUS_USE_PCH AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.16")
     target_precompile_headers(orpheus PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/pch.h)
@@ -315,6 +378,86 @@ if(ORPHEUS_BUILD_EXAMPLES)
         COMMENT "Copying assets for example 2"
     )
 endif()
+
+# -----------------------------------------------------------------------------
+# Web Example (Emscripten only)
+# -----------------------------------------------------------------------------
+if(EMSCRIPTEN)
+    # The custom AudioWorklet backend source — compiled with atomics+bulk-memory
+    # so it can run on the Wasm audio worklet thread.  We compile it as a
+    # separate object library so only this file gets the extra flags.
+    add_library(orpheus_web_backend OBJECT
+        src/backend/soloud_emscripten_audioworklet.cpp)
+    target_include_directories(orpheus_web_backend PRIVATE
+        ${SOLOUD_INCLUDE_DIR}
+        include)
+    target_compile_options(orpheus_web_backend PRIVATE
+        -matomics
+        -mbulk-memory)
+    target_link_options(orpheus_web_backend PRIVATE
+        -matomics
+        -mbulk-memory)
+
+    # Main web executable — links orpheus + the backend object
+    add_executable(orpheus_web example/example_web.cpp)
+    target_include_directories(orpheus_web PRIVATE ${JSON_INCLUDE_DIR})
+    target_link_libraries(orpheus_web PRIVATE orpheus $<TARGET_OBJECTS:orpheus_web_backend>)
+
+    # example_web.cpp must also be compiled with atomics+bulk-memory because
+    # -sWASM_WORKERS=1 emits --shared-memory at link time, which requires ALL .o
+    # files to declare they support those features.
+    target_compile_options(orpheus_web PRIVATE -matomics -mbulk-memory)
+
+
+    # .html suffix is required for --shell-file to produce an HTML output
+    set_target_properties(orpheus_web PROPERTIES
+        OUTPUT_NAME "orpheus_web"
+        SUFFIX      ".html"
+    )
+
+    # Link flags for the AudioWorklet build
+    target_link_options(orpheus_web PRIVATE
+        # Exported C functions callable from JavaScript
+        "-sEXPORTED_FUNCTIONS=['_main','_malloc','_free',\
+'_orpheus_init','_orpheus_is_ready','_orpheus_mark_ready','_orpheus_mark_failed',\
+'_orpheus_play_music','_orpheus_play_waterfall','_orpheus_play_cave','_orpheus_play_sfx',\
+'_orpheus_set_music_volume','_orpheus_set_sfx_volume',\
+'_orpheus_apply_underwater','_orpheus_apply_above',\
+'_orpheus_stop_all','_orpheus_get_listener_x']"
+        # Expose runtime helpers + HEAP views for any EM_ASM still in SoLoud
+        "-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap',\
+'HEAPU8','HEAPU16','HEAPU32','HEAP8','HEAP16','HEAP32','HEAPF32','HEAPF64']"
+        # AudioWorklet backend requires atomics + bulk-memory on the linker line too
+        -matomics
+        -mbulk-memory
+        # Enable Emscripten's AudioWorklet + Wasm Workers infrastructure
+        -sAUDIO_WORKLET=1
+        -sWASM_WORKERS=1
+        # Memory
+        -sALLOW_MEMORY_GROWTH=1
+        # Embed assets into the WASM virtual filesystem
+        "--preload-file=${CMAKE_CURRENT_SOURCE_DIR}/assets@/assets"
+        # Custom HTML shell (contains {{{ SCRIPT }}} placeholder)
+        "--shell-file=${CMAKE_CURRENT_SOURCE_DIR}/example/example_web.html"
+    )
+
+    # Copy build outputs to web-dist
+    add_custom_command(TARGET orpheus_web POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/web-dist
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${CMAKE_BINARY_DIR}/orpheus_web.js
+            ${CMAKE_BINARY_DIR}/orpheus_web.wasm
+            ${CMAKE_BINARY_DIR}/orpheus_web.html
+            ${CMAKE_BINARY_DIR}/web-dist/
+        COMMENT "Copying web output to build/web-dist/"
+    )
+
+    message(STATUS "Web example target 'orpheus_web' configured (AudioWorklet backend)")
+    message(STATUS "  Output: build/orpheus_web.html + .js + .wasm")
+    message(STATUS "  Serve:  cd build && python3 -m http.server 8080")
+endif()
+
+
 
 # -----------------------------------------------------------------------------
 # Installation

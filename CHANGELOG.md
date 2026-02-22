@@ -5,6 +5,17 @@ All notable changes to Orpheus will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.8] - 2026-02-22
+
+### Added
+- **WebAssembly**: Full Emscripten build target (`orpheus-wasm`) included in release pipeline.
+- **WebAssembly**: AudioWorklet backend via modern miniaudio (v0.11.21), replacing the older miniaudio bundled with SoLoud.
+- **WebAssembly**: Custom `soloud_emscripten_audioworklet.cpp` backend with `MA_ENABLE_AUDIO_WORKLETS` support.
+- **Build**: Emscripten web build now only compiles the library (`--target orpheus`), excluding the interactive demo from the release artifact.
+
+### Fixed
+- **WebAssembly**: Playlist-backed music events now loop correctly (`loopPlaylist = true`) so bus volume changes apply to live voice handles.
+
 ## [0.0.7] - 2026-01-30
 
 ### Added

@@ -41,6 +41,11 @@ jobs:
             lib_ext: .a
             android: true
             abi: arm64-v8a
+          - name: WebAssembly
+            os: ubuntu-latest
+            artifact: orpheus-wasm
+            lib_ext: .a
+            wasm: true
 
     steps:
       - name: Checkout code
@@ -102,8 +107,30 @@ jobs:
             -DORPHEUS_BUILD_TESTS=OFF \
             -DORPHEUS_BUILD_EXAMPLES=OFF
 
+      - name: Install Emscripten SDK
+        if: matrix.wasm
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: latest
+
+      - name: Configure CMake (WebAssembly)
+        if: matrix.wasm
+        run: |
+          emcmake cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DORPHEUS_BUILD_TESTS=OFF \
+            -DORPHEUS_BUILD_EXAMPLES=OFF \
+            -DORPHEUS_USE_SYSTEM_SOLOUD=OFF
+
       - name: Build
-        run: cmake --build build --config Release --parallel
+        shell: bash
+        run: |
+          if [ "${{ matrix.wasm }}" = "true" ]; then
+            # Only build the library — skip the orpheus_web demo executable
+            cmake --build build --target orpheus --config Release --parallel
+          else
+            cmake --build build --config Release --parallel
+          fi
 
       - name: Package (Linux)
         if: runner.os == 'Linux' && !matrix.android
@@ -141,6 +168,23 @@ jobs:
           cp -r include/* dist/include/
           # Merge SoLoud into Orpheus for a single fat static library
           echo "CREATE dist/lib/${{ matrix.abi }}/liborpheus.a" > merge.mri
+          echo "ADDLIB build/liborpheus.a" >> merge.mri
+          echo "ADDLIB build/libsoloud_fetched.a" >> merge.mri
+          echo "SAVE" >> merge.mri
+          echo "END" >> merge.mri
+          ar -M < merge.mri
+          cp README.md dist/
+          cp CHANGELOG.md dist/
+          cp LICENSE dist/ 2>/dev/null || echo "MIT" > dist/LICENSE
+          cd dist && zip -r ../${{ matrix.artifact }}.zip .
+
+      - name: Package (WebAssembly)
+        if: matrix.wasm
+        run: |
+          mkdir -p dist/include dist/lib
+          cp -r include/* dist/include/
+          # Merge SoLoud into Orpheus
+          echo "CREATE dist/lib/liborpheus.a" > merge.mri
           echo "ADDLIB build/liborpheus.a" >> merge.mri
           echo "ADDLIB build/libsoloud_fetched.a" >> merge.mri
           echo "SAVE" >> merge.mri
@@ -198,5 +242,6 @@ jobs:
             artifacts/orpheus-macos-arm64/*.zip
             artifacts/orpheus-windows-x64/*.zip
             artifacts/orpheus-android-arm64/*.zip
+            artifacts/orpheus-wasm/*.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
