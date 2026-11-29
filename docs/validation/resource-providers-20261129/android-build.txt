@@ -1,0 +1,5 @@
+[ 76%] Built target soloud_fetched
+[ 80%] Building CXX object CMakeFiles/orpheus.dir/src/MusicManager.cpp.o
+[ 80%] Building CXX object CMakeFiles/orpheus.dir/src/SoundBank.cpp.o
+[ 81%] Linking CXX static library liborpheus.a
+[100%] Built target orpheus

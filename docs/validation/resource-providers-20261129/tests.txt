@@ -1,0 +1,6 @@
+[INFO] test2
+[WARN] InvalidFormat: Cannot load audio 'apk/bad.wav': SoLoud code 3 (invalid decoded length)
+Randomness seeded to: 3595701585
+===============================================================================
+All tests passed (263 assertions in 75 test cases)
+

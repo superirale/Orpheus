@@ -11,6 +11,7 @@
 
 // Orpheus library headers
 #include "AudioManager.h"
+#include "ResourceProvider.h"
 #include "Bus.h"
 #include "DSPFilters.h"
 #include "Error.h"

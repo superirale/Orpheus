@@ -1,26 +1,33 @@
 #include "../include/SoundBank.h"
+#include "ResourceIO.h"
 
 namespace Orpheus {
 
 Status SoundBank::LoadFromJsonFile(const std::string &jsonPath) {
-  std::ifstream file(jsonPath);
-  if (!file.is_open()) {
-    return Error(ErrorCode::FileNotFound,
-                 "Failed to open JSON file: " + jsonPath);
-  }
+  auto text = Detail::ReadResourceText(jsonPath, provider_);
+  if (!text)
+    return text.GetError();
+  auto status = LoadFromJson(text.Value());
+  if (!status)
+    return Error(status.GetError().Code(),
+                 "Bank '" + jsonPath + "': " + status.GetError().Message());
+  return status;
+}
 
+Status SoundBank::LoadFromJson(const std::string &text) {
   try {
-    nlohmann::json j;
-    file >> j;
+    nlohmann::json j = nlohmann::json::parse(text);
 
-    if (j.is_array()) {
-      for (const auto &eventJson : j) {
-        auto result = RegisterEventFromJson(eventJson.dump());
-        if (result.IsError()) {
-          return result;
-        }
-      }
+    if (!j.is_array())
+      return Error(ErrorCode::InvalidFormat, "Sound bank must be a JSON array");
+    SoundBank staged;
+    for (const auto &eventJson : j) {
+      auto result = staged.RegisterEventFromJson(eventJson.dump());
+      if (!result)
+        return result;
     }
+    for (auto &[name, event] : staged.events)
+      events[name] = std::move(event);
     return Ok();
   } catch (const std::exception &e) {
     return Error(ErrorCode::JsonParseError, e.what());

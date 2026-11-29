@@ -5,6 +5,7 @@
  * Provides stingers, transitions, and beat-synchronized segment changes.
  */
 #pragma once
+#include "ResourceProvider.h"
 
 #include <functional>
 #include <memory>
@@ -87,6 +88,11 @@ public:
    * @param fadeTime Crossfade duration in seconds.
    */
   void PlaySegment(const std::string &segment, float fadeTime = 0.5f);
+  Status TryPlaySegment(const std::string& segment, float fadeTime = 0.5f);
+  Status TryPlayStinger(const std::string& stinger, float volume = 1.0f);
+  void SetResourceProvider(ResourceProvider provider);
+  // Last synchronous or queued loading failure; cleared by a successful load.
+  std::optional<Error> GetLastError() const;
 
   /**
    * @brief Queue a segment to play at the next sync point.

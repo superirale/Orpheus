@@ -42,6 +42,7 @@ class AudioManager::Impl {
 public:
   SoLoud::Soloud engine;
   SoundBank bank;
+  ResourceProvider provider;
   AudioEvent event;
   VoicePool voicePool;
   std::unordered_map<std::string, std::shared_ptr<Bus>> buses;
@@ -99,7 +100,9 @@ public:
   void InitSubsystems() {
     NativeEngineHandle engineHandle{&engine};
     event = AudioEvent(engineHandle, bank);
+    event.SetResourceProvider(provider);
     musicManager = std::make_unique<MusicManager>(engineHandle, bank);
+    musicManager->SetResourceProvider(provider);
     hdrFilter = std::make_unique<HDRFilter>(&hdrMixer);
   }
 };
@@ -198,6 +201,9 @@ Status AudioManager::Init() {
 
 void AudioManager::Shutdown() {
   if (pImpl) {
+    pImpl->engine.stopAll();
+    pImpl->event.StopAll();
+    if (pImpl->musicManager) pImpl->musicManager->Stop(0);
     pImpl->engine.deinit();
   }
 }
@@ -303,8 +309,10 @@ void AudioManager::Update(float dt) {
         voice->handle = pImpl->event.Play(voice->eventName);
       }
     }
+    // Do not retry a missing/corrupt deferred resource every update.
+    if (voice->IsReal() && voice->handle == 0) pImpl->voicePool.StopVoice(voice);
     // Handle voices that became virtual
-    else if (voice->IsVirtual() && voice->handle != 0) {
+    if (voice->IsVirtual() && voice->handle != 0) {
       pImpl->engine.stop(voice->handle);
       voice->handle = 0;
     }
@@ -453,6 +461,7 @@ void AudioManager::Update(float dt) {
 
   // Update interactive music
   pImpl->musicManager->Update(dt);
+  pImpl->event.Update();
 
   pImpl->engine.update3dAudio();
 }
@@ -514,72 +523,14 @@ Result<VoiceID> AudioManager::PlayEvent(const std::string &name,
       }
     }
 
-    // Update event name to actual sound
-    // file/event for Play() if needed?
-    // Actually Play expects an Event Name, not a file path.
-    // Wait, the EventDescriptor has a 'path' but also 'sounds'.
-    // If 'sounds' is used, are they file paths or other Event names?
-    // Looking at SoundBank.h: "std::vector<std::string> sounds; ///< Multiple
-    // sound paths for playlists" So they are paths! But pImpl->event.Play()
-    // takes an eventName and looks it up in SoundBank. This implies we need a
-    // way to play a raw file or we need temporary event descriptors for
-    // playlist items.
-
-    // Correction: AudioEvent::Play logic takes an eventName logic to look up
-    // the struct. If we want to support playlists of *files* inside a single
-    // Event, we need AudioEvent to support playing a file directly OR
-    // AudioEvent::Play should take a path if we change it.
-
-    // Let's look at AudioEvent::Play again.
-    // It calls m_Impl->bank->FindEvent(eventName).
-
-    // Problem: The current system relies on looking up the EventDescriptor by
-    // name. Use Case: Event "Footsteps" has sounds ["step1.wav", "step2.wav"].
-    // When we play "Footsteps", we want to pick one wav.
-
-    // If we change voice->eventName to "step1.wav", FindEvent("step1.wav") will
-    // fail.
-
-    // Solution: We need a way to tell AudioEvent "Play this specific file using
-    // the settings of THIS event descriptor". Or we modify AudioEvent::Play to
-    // optionally take an override path.
-
-    // Let's modify AudioEvent::Play or add a new InternalPlay.
-    // Or, since we are inside AudioManager, maybe we can access the engine
-    // directly? pImpl->event is a wrapper.
-
-    // Actually, looking at AudioEvent.cpp, it does:
-    // auto eventResult = m_Impl->bank->FindEvent(eventName);
-    // ...
-    // wav->load(ed.path.c_str());
-
-    // If we simply put the chosen sound path into the Voice struct, we can pass
-    // it to a modified Play function.
-
-    // Let's assume for now we will refactor Play to support this, or add a
-    // helper. For this step, I will stick to the plan of setting up the Voice
-    // state. However, I need to resolve how to play a specific file from the
-    // playlist.
-
-    // Refined Plan for Play:
-    // If using playlist, we need to bypass the standard "FindEvent" lookup in
-    // AudioEvent OR we need to update how we call it.
-
-    // NOTE: For this specific tool call, I will write the logic to set up the
-    // Voice. I will use a placeholder comment for the actual playing of the
-    // playlist item and then address the `AudioEvent` API limitation in the
-    // next steps.
-
     if (pImpl->voicePool.MakeReal(voice)) {
-      // If playlist, we need to play the specific file.
-      // If not playlist, play the event name.
-      if (!voice->playlist.empty()) {
-        // We need a new way to play a file with the context of the event
-        // pImpl->event.PlaySoundFile(soundToPlay, ed); // Hypothetical
-        voice->handle = pImpl->event.PlayFromEvent(soundToPlay, ed);
-      } else {
-        voice->handle = pImpl->event.Play(name);
+      auto played = voice->playlist.empty() ? pImpl->event.TryPlay(name)
+                                          : pImpl->event.TryPlayFromEvent(soundToPlay, ed);
+      if (!played) {
+        pImpl->voicePool.StopVoice(voice);
+        return played.GetError();
       }
+      voice->handle = played.Value();
     }
   }
 
@@ -587,11 +538,18 @@ Result<VoiceID> AudioManager::PlayEvent(const std::string &name,
 }
 
 Result<AudioHandle> AudioManager::PlayEventDirect(const std::string &name) {
-  AudioHandle h = pImpl->event.Play(name);
-  if (h == 0) {
-    return Error(ErrorCode::PlaybackFailed, "Failed to play event: " + name);
-  }
-  return h;
+  return pImpl->event.TryPlay(name);
+}
+
+void AudioManager::SetResourceProvider(ResourceProvider provider) {
+  pImpl->provider = std::move(provider);
+  pImpl->bank.SetResourceProvider(pImpl->provider);
+  pImpl->event.SetResourceProvider(pImpl->provider);
+  if (pImpl->musicManager) pImpl->musicManager->SetResourceProvider(pImpl->provider);
+}
+
+Status AudioManager::LoadEventsFromJson(const std::string& text) {
+  return pImpl->bank.LoadFromJson(text);
 }
 
 void AudioManager::RegisterEvent(const EventDescriptor &ed) {

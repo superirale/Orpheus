@@ -5,6 +5,7 @@ A lightweight, FMOD/Wwise-inspired audio engine built on [SoLoud](https://solhsa
 ## Features
 
 - **Event System** — Register and play named audio events from code or JSON
+- **Virtual Resources** — [Host-provided seekable readers](docs/RESOURCE_PROVIDERS.md) for APK assets, bundles, events and streamed music
 - **3D Listeners** — Handle-based spatial audio (supports multiple listeners)
 - **Audio Zones** — Spatial audio regions with distance-based volume falloff
 - **Zone-Triggered Snapshots** — Bind snapshots to zones for automatic mix changes
