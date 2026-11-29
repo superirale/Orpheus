@@ -1,5 +1,8 @@
 #include "../include/MusicManager.h"
+#include "../include/Log.h"
 #include "../include/SoundBank.h"
+#include "ResourceIO.h"
+#include <algorithm>
 
 #include <soloud.h>
 #include <soloud_wav.h>
@@ -39,7 +42,9 @@ struct MusicManagerImpl {
   std::function<void(int)> beatCallback;
 
   // Store active sounds
-  std::vector<std::shared_ptr<SoLoud::AudioSource>> activeSounds;
+  std::vector<Detail::PlayingSound> activeSounds;
+  ResourceProvider provider;
+  std::optional<Error> lastError;
 
   MusicManagerImpl(SoLoud::Soloud *eng, SoundBank &bk)
       : engine(eng), bank(&bk) {}
@@ -60,48 +65,60 @@ float MusicManager::GetBPM() const { return m_Impl->bpm; }
 
 void MusicManager::SetBeatsPerBar(int beats) { m_Impl->beatsPerBar = beats; }
 
-void MusicManager::PlaySegment(const std::string &segment, float fadeTime) {
-  if (m_Impl->currentHandle != 0 && fadeTime > 0.0f) {
-    // Move current to fading out
+void MusicManager::SetResourceProvider(ResourceProvider provider) {
+  m_Impl->provider = std::move(provider);
+}
+std::optional<Error> MusicManager::GetLastError() const {
+  return m_Impl->lastError;
+}
+
+Status MusicManager::TryPlaySegment(const std::string &segment,
+                                    float fadeTime) {
+  const auto fail = [&](const Error &error) -> Status {
+    m_Impl->lastError = error;
+    return error;
+  };
+  if (!m_Impl->engine)
+    return fail(
+        Error(ErrorCode::NotInitialized, "Audio engine is not initialized"));
+  auto event = m_Impl->bank->FindEvent(segment);
+  if (!event)
+    return fail(event.GetError());
+  auto loaded = Detail::LoadSound(event.Value().path, true, m_Impl->provider);
+  if (!loaded)
+    return fail(loaded.GetError());
+  auto sound = std::move(loaded.Value());
+  sound.source->setLooping(true);
+  // Load and start the new track before altering the audible track. A failed
+  // resource/decoder must not interrupt the current music or its crossfade.
+  const auto next = m_Impl->engine->play(*sound.source);
+  if (!next)
+    return fail(Error(ErrorCode::PlaybackFailed,
+                      "Cannot play music '" + event.Value().path + "'"));
+  if (m_Impl->fadingOutHandle)
+    m_Impl->engine->stop(m_Impl->fadingOutHandle);
+  m_Impl->fadingOutHandle = 0;
+  m_Impl->fadeDuration = 0;
+  if (m_Impl->currentHandle && fadeTime > 0) {
     m_Impl->fadingOutHandle = m_Impl->currentHandle;
     m_Impl->fadeDuration = fadeTime;
-    m_Impl->fadeProgress = 0.0f;
-
-    // Start new segment
-    auto eventResult = m_Impl->bank->FindEvent(segment);
-    if (eventResult.IsError()) {
-      return;
-    }
-    const auto &ed = eventResult.Value();
-
-    auto wavstream = std::make_shared<SoLoud::WavStream>();
-    wavstream->load(ed.path.c_str());
-    wavstream->setLooping(true);
-    m_Impl->currentHandle = m_Impl->engine->play(*wavstream);
-    m_Impl->engine->setVolume(m_Impl->currentHandle, 0.0f); // Start silent
-    m_Impl->activeSounds.push_back(wavstream);
-    m_Impl->currentSegment = segment;
-  } else {
-    // Stop current if playing
-    if (m_Impl->currentHandle != 0) {
-      m_Impl->engine->stop(m_Impl->currentHandle);
-    }
-
-    // Start new segment
-    auto eventResult = m_Impl->bank->FindEvent(segment);
-    if (eventResult.IsError()) {
-      return;
-    }
-    const auto &ed = eventResult.Value();
-
-    auto wavstream = std::make_shared<SoLoud::WavStream>();
-    wavstream->load(ed.path.c_str());
-    wavstream->setLooping(true);
-    m_Impl->currentHandle = m_Impl->engine->play(*wavstream);
-    m_Impl->activeSounds.push_back(wavstream);
-    m_Impl->currentSegment = segment;
-    m_Impl->currentVolume = 1.0f;
+    m_Impl->fadeProgress = 0;
+    m_Impl->engine->setVolume(next, 0);
+  } else if (m_Impl->currentHandle) {
+    m_Impl->engine->stop(m_Impl->currentHandle);
   }
+  m_Impl->currentHandle = next;
+  m_Impl->currentVolume = 1;
+  m_Impl->currentSegment = segment;
+  m_Impl->activeSounds.push_back({next, std::move(sound)});
+  m_Impl->lastError.reset();
+  return Ok();
+}
+
+void MusicManager::PlaySegment(const std::string &segment, float fadeTime) {
+  auto status = TryPlaySegment(segment, fadeTime);
+  if (!status)
+    ORPHEUS_WARN(status.GetError().What());
 }
 
 void MusicManager::QueueSegment(const std::string &segment, TransitionSync sync,
@@ -113,36 +130,68 @@ void MusicManager::QueueSegment(const std::string &segment, TransitionSync sync,
   m_Impl->queue.push(qs);
 }
 
+Status MusicManager::TryPlayStinger(const std::string &stinger, float volume) {
+  const auto fail = [&](const Error &error) -> Status {
+    m_Impl->lastError = error;
+    return error;
+  };
+  if (!m_Impl->engine)
+    return fail(
+        Error(ErrorCode::NotInitialized, "Audio engine is not initialized"));
+  auto event = m_Impl->bank->FindEvent(stinger);
+  if (!event)
+    return fail(event.GetError());
+  auto loaded = Detail::LoadSound(event.Value().path, false, m_Impl->provider);
+  if (!loaded)
+    return fail(loaded.GetError());
+  auto sound = std::move(loaded.Value());
+  const auto handle = m_Impl->engine->play(*sound.source);
+  if (!handle)
+    return fail(Error(ErrorCode::PlaybackFailed,
+                      "Cannot play stinger '" + event.Value().path + "'"));
+  m_Impl->engine->setVolume(handle, volume);
+  m_Impl->activeSounds.push_back({handle, std::move(sound)});
+  m_Impl->lastError.reset();
+  return Ok();
+}
 void MusicManager::PlayStinger(const std::string &stinger, float volume) {
-  auto eventResult = m_Impl->bank->FindEvent(stinger);
-  if (eventResult.IsError()) {
-    return;
-  }
-  const auto &ed = eventResult.Value();
-
-  auto wav = std::make_shared<SoLoud::Wav>();
-  wav->load(ed.path.c_str());
-  AudioHandle h = m_Impl->engine->play(*wav);
-  m_Impl->engine->setVolume(h, volume);
-  m_Impl->activeSounds.push_back(wav);
+  auto status = TryPlayStinger(stinger, volume);
+  if (!status)
+    ORPHEUS_WARN(status.GetError().What());
 }
 
 void MusicManager::Stop(float fadeTime) {
-  if (m_Impl->currentHandle == 0) {
+  if (!m_Impl)
     return;
+  // Cancel both sides of a crossfade, including any track already scheduled
+  // to stop. Update must not restore its volume after this explicit stop.
+  for (auto &sound : m_Impl->activeSounds) {
+    if (fadeTime > 0) {
+      m_Impl->engine->fadeVolume(sound.handle, 0, fadeTime);
+      m_Impl->engine->scheduleStop(sound.handle, fadeTime);
+    } else {
+      m_Impl->engine->stop(sound.handle);
+    }
   }
-
-  if (fadeTime > 0.0f) {
-    m_Impl->engine->fadeVolume(m_Impl->currentHandle, 0.0f, fadeTime);
-    m_Impl->engine->scheduleStop(m_Impl->currentHandle, fadeTime);
-  } else {
-    m_Impl->engine->stop(m_Impl->currentHandle);
-  }
+  if (fadeTime <= 0)
+    m_Impl->activeSounds.clear();
   m_Impl->currentHandle = 0;
+  m_Impl->fadingOutHandle = 0;
+  m_Impl->fadeDuration = 0;
+  m_Impl->fadeProgress = 0;
   m_Impl->currentSegment.clear();
+  m_Impl->queue = {};
 }
 
 void MusicManager::Update(float dt) {
+  auto &sounds = m_Impl->activeSounds;
+  sounds.erase(std::remove_if(sounds.begin(), sounds.end(),
+                              [&](const auto &sound) {
+                                return !m_Impl->engine->isValidVoiceHandle(
+                                    sound.handle);
+                              }),
+               sounds.end());
+  const int previousBeat = m_Impl->lastBeat;
   // Update beat position
   float beatsPerSecond = m_Impl->bpm / 60.0f;
   m_Impl->beatPosition += dt * beatsPerSecond;
@@ -189,7 +238,7 @@ void MusicManager::Update(float dt) {
 
     case TransitionSync::NextBeat: {
       int curBeat = static_cast<int>(m_Impl->beatPosition);
-      if (curBeat != m_Impl->lastBeat) {
+      if (curBeat != previousBeat) {
         shouldTransition = true;
       }
       break;
@@ -198,7 +247,7 @@ void MusicManager::Update(float dt) {
     case TransitionSync::NextBar: {
       int currentBar =
           static_cast<int>(m_Impl->beatPosition) / m_Impl->beatsPerBar;
-      int lastBar = m_Impl->lastBeat / m_Impl->beatsPerBar;
+      int lastBar = previousBeat / m_Impl->beatsPerBar;
       if (currentBar != lastBar) {
         shouldTransition = true;
       }
@@ -219,7 +268,10 @@ int MusicManager::GetBarPosition() const {
   return static_cast<int>(m_Impl->beatPosition) / m_Impl->beatsPerBar;
 }
 
-bool MusicManager::IsPlaying() const { return m_Impl->currentHandle != 0; }
+bool MusicManager::IsPlaying() const {
+  return m_Impl->currentHandle != 0 &&
+         m_Impl->engine->isValidVoiceHandle(m_Impl->currentHandle);
+}
 
 void MusicManager::SetBeatCallback(std::function<void(int beat)> callback) {
   m_Impl->beatCallback = std::move(callback);

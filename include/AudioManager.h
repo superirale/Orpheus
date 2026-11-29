@@ -8,6 +8,7 @@
  * @see Orpheus.h for the single-include header.
  */
 #pragma once
+#include "ResourceProvider.h"
 
 #include <functional>
 #include <memory>
@@ -176,6 +177,10 @@ public:
    * @return Status indicating success or error.
    */
   Status LoadEventsFromFile(const std::string &jsonPath);
+  Status LoadEventsFromJson(const std::string& text);
+  // Main-thread only; can be configured before Init. Existing streams keep
+  // their readers. Pass {} to restore normal filesystem loading.
+  void SetResourceProvider(ResourceProvider provider);
 
   /// @}
 

@@ -5,6 +5,7 @@
  * Provides event registration and lookup from JSON definitions.
  */
 #pragma once
+#include "ResourceProvider.h"
 
 #include <cstdint>
 #include <fstream>
@@ -84,6 +85,8 @@ struct EventDescriptor {
  */
 class SoundBank {
 public:
+  void SetResourceProvider(ResourceProvider provider) { provider_ = std::move(provider); }
+  Status LoadFromJson(const std::string& text);
   /**
    * @brief Load events from a JSON file.
    * @param jsonPath Path to the JSON file.
@@ -112,6 +115,7 @@ public:
   [[nodiscard]] Result<EventDescriptor> FindEvent(const std::string &name);
 
 private:
+  ResourceProvider provider_;
   std::unordered_map<std::string, EventDescriptor> events;
 };
 

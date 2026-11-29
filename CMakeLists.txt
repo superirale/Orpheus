@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(Orpheus 
-    VERSION 0.0.8 
+    VERSION 0.0.9
     DESCRIPTION "Audio management library built on SoLoud"
     LANGUAGES C CXX
 )
@@ -262,6 +262,7 @@ set(ORPHEUS_SOURCES
     src/MixZone.cpp
     src/ReverbZone.cpp
     src/SoundBank.cpp
+    src/ResourceIO.cpp
     src/Event.cpp
     src/AudioZone.cpp
     src/Ducker.cpp
@@ -270,6 +271,7 @@ set(ORPHEUS_SOURCES
 
 set(ORPHEUS_HEADERS
     include/AudioManager.h
+    include/ResourceProvider.h
     include/Bus.h
     include/DSPFilters.h
     include/Event.h
@@ -530,11 +532,24 @@ if(ORPHEUS_BUILD_TESTS)
     )
     FetchContent_MakeAvailable(Catch2)
 
+    # Deterministic mixer tests must not open an operating-system audio device.
+    if(TARGET soloud_fetched)
+        target_sources(soloud_fetched PRIVATE "${soloud_SOURCE_DIR}/src/backend/null/soloud_null.cpp")
+        target_compile_definitions(soloud_fetched PRIVATE WITH_NULL)
+    endif()
+
     # Test sources
     file(GLOB ORPHEUS_TEST_SOURCES "tests/*.cpp")
 
     add_executable(orpheus_tests ${ORPHEUS_TEST_SOURCES})
     target_link_libraries(orpheus_tests PRIVATE orpheus Catch2::Catch2WithMain)
+    if(TARGET soloud_fetched)
+        target_link_libraries(orpheus_tests PRIVATE soloud_fetched)
+    elseif(TARGET soloud::soloud)
+        target_link_libraries(orpheus_tests PRIVATE soloud::soloud)
+    else()
+        target_include_directories(orpheus_tests PRIVATE ${SOLOUD_INCLUDE_DIRS})
+    endif()
     target_include_directories(orpheus_tests PRIVATE 
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${JSON_INCLUDE_DIR}

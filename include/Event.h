@@ -6,6 +6,7 @@
  * with automatic bus routing and filter support.
  */
 #pragma once
+#include "ResourceProvider.h"
 
 #include <functional>
 #include <memory>
@@ -59,6 +60,11 @@ public:
    * @param router Callback function for bus routing.
    */
   void SetBusRouter(BusRouterCallback router);
+  void SetResourceProvider(ResourceProvider provider);
+  Result<AudioHandle> TryPlay(const std::string& eventName, const std::string& busName = "Master");
+  Result<AudioHandle> TryPlayFromEvent(const std::string& path, const EventDescriptor& descriptor);
+  void Update(); // releases finished sources/readers; called by AudioManager
+  void StopAll();
 
   /**
    * @brief Play an audio event.
