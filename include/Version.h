@@ -13,10 +13,10 @@
 #define ORPHEUS_VERSION_MINOR 0
 
 /// Patch version number
-#define ORPHEUS_VERSION_PATCH 10
+#define ORPHEUS_VERSION_PATCH 11
 
 /// Full version string (e.g., "1.0.0")
-#define ORPHEUS_VERSION_STRING "0.0.10"
+#define ORPHEUS_VERSION_STRING "0.0.11"
 
 /// Version as a single integer (MAJOR * 10000 + MINOR * 100 + PATCH)
 #define ORPHEUS_VERSION_NUMBER                                                 \
