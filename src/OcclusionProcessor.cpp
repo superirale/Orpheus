@@ -96,9 +96,6 @@ void OcclusionProcessor::ApplyDSP(NativeEngineHandle engine, Voice &voice) {
     return;
   }
 
-  float occludedVolume = voice.volume * voice.occlusionVolume;
-  soloudEngine->setVolume(voice.handle, occludedVolume);
-
   soloudEngine->setFilterParameter(voice.handle, 0,
                                    SoLoud::BiquadResonantFilter::FREQUENCY,
                                    voice.currentLowPassFreq);

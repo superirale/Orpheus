@@ -1,6 +1,7 @@
 #include "../Orpheus.h"
 
 #include <chrono>
+#include <iomanip>
 #include <iostream>
 #include <thread>
 
@@ -44,6 +45,7 @@ int main(int argc, char **argv) {
   musicEvent.volumeMin = 0.7f;
   musicEvent.stream = true;
   musicEvent.priority = 255;
+  musicEvent.maxDistance = 1000.0f; // stays audible along the whole walk
   audio.RegisterEvent(musicEvent);
   std::cout << "Registered 'music' event\n";
 
@@ -70,7 +72,7 @@ int main(int argc, char **argv) {
   audio.SetListenerPosition(listener, 0.0f, 0.0f, 0.0f);
 
   // Play background music with surround panning
-  auto musicResult = audio.PlayEvent("music");
+  auto musicResult = audio.PlayEvent("music", {0, 0, 0}); // positional, so walls occlude it
   AudioHandle musicHandle = musicResult.Value();
 
   // Apply surround gains - music coming from front-center

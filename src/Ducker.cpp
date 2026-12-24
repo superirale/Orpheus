@@ -88,16 +88,10 @@ void Ducker::Update(
     }
   }
 
-  // Apply duck levels to buses
-  for (const auto &[busName, level] : targetLevels) {
-    auto it = buses.find(busName);
-    if (it != buses.end() && it->second) {
-      // Only set volume if level has changed significantly
-      float currentVolume = it->second->GetVolume();
-      if (std::abs(currentVolume - level) > 0.001f) {
-        it->second->SetVolume(level);
-      }
-    }
+  // Buses without a rule (including removed ones) return to unity gain.
+  for (auto &[busName, bus] : buses) {
+    auto it = targetLevels.find(busName);
+    bus->SetDuckGain(it != targetLevels.end() ? it->second : 1.0f);
   }
 }
 

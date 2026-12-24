@@ -1,6 +1,8 @@
 #include "../include/SoundBank.h"
 #include "ResourceIO.h"
 
+#include <nlohmann/json.hpp>
+
 namespace Orpheus {
 
 Status SoundBank::LoadFromJsonFile(const std::string &jsonPath) {

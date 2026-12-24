@@ -20,12 +20,13 @@ Voice *VoicePool::AllocateVoice(const std::string &eventName, uint8_t priority,
     voice = CreateVoice();
   }
 
+  // Slots are reused: drop velocity, markers, gains, etc. of the last sound.
+  *voice = Voice{};
   voice->id = m_NextVoiceID++;
   voice->eventName = eventName;
   voice->priority = priority;
   voice->position = position;
   voice->distanceSettings = distanceSettings;
-  voice->playbackTime = 0.0f;
   voice->startTime = m_CurrentTime;
   voice->state = VoiceState::Virtual;
 
@@ -44,8 +45,8 @@ bool VoicePool::MakeReal(Voice *voice) {
 
   Voice *victim = FindVoiceToSteal(voice->priority, voice->audibility);
   if (victim) {
+    // The handle stays set: AudioManager stops the sound, then clears it.
     victim->state = VoiceState::Virtual;
-    victim->handle = 0;
     voice->state = VoiceState::Real;
     return true;
   }
@@ -56,7 +57,6 @@ bool VoicePool::MakeReal(Voice *voice) {
 void VoicePool::MakeVirtual(Voice *voice) {
   if (voice && voice->IsReal()) {
     voice->state = VoiceState::Virtual;
-    voice->handle = 0;
   }
 }
 

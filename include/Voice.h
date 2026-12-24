@@ -79,6 +79,8 @@ struct Voice {
   Vector3 position{0, 0, 0};         ///< Position in world space
   Vector3 velocity{0, 0, 0};         ///< Velocity in world space (for Doppler)
   DistanceSettings distanceSettings; ///< Distance attenuation settings
+  bool spatial = true;               ///< false = 2D: ignores position entirely
+  float basePitch = 1.0f;            ///< Pitch chosen by the event
   float dopplerPitch = 1.0f;         ///< Calculated Doppler pitch multiplier
   /// @}
 
@@ -135,9 +137,17 @@ struct Voice {
    * @param listenerPos Listener position in world space.
    */
   void UpdateAudibility(const Vector3 &listenerPos) {
-    float dist = GetDistance(listenerPos);
-    float distAtten = CalculateAttenuation(dist, distanceSettings);
-    audibility = volume * distAtten;
+    audibility = volume * GetDistanceGain(listenerPos);
+  }
+
+  /**
+   * @brief Get distance attenuation (always 1.0 for non-spatial voices).
+   * @param listenerPos Listener position in world space.
+   */
+  [[nodiscard]] float GetDistanceGain(const Vector3 &listenerPos) const {
+    return spatial ? CalculateAttenuation(GetDistance(listenerPos),
+                                          distanceSettings)
+                   : 1.0f;
   }
 
   /**

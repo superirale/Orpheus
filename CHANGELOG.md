@@ -5,6 +5,32 @@ All notable changes to Orpheus will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `AudioManager::InitHeadless()` for running without an audio device, and mixing tests that use it.
+- `AudioManager::SetVoicePosition()`, which was documented but missing.
+
+### Changed
+- `PlayEvent(name)` without a position is now 2D. `PlayEvent(name, position)` fades with distance up to `maxDistance`; pass a position to keep occlusion and Doppler.
+- `Master` volume now scales every other bus.
+- `MusicManager` playback goes through the `Music` bus, or the event's own bus if it names another one.
+- `ResetEventVolume()` resets the event's bus to 1.0, because event volume is now applied separately.
+- `CreateBus()` keeps an existing bus instead of replacing it.
+- `SoundBank.h` no longer includes nlohmann/json, so users of the library don't need it.
+
+### Fixed
+- Bus volumes, snapshots and ducking now affect sounds started with `PlayEvent()`.
+- Events play on the bus named in their descriptor instead of always using `Master`.
+- Doppler multiplies the event's pitch instead of replacing it.
+- Ducking reacts only to sounds on the sidechain bus, and no longer overwrites the target bus's volume.
+- Reused voices no longer inherit velocity or markers from the previous sound.
+- A voice whose slot is stolen stops sounding instead of playing on past the voice limit.
+- Mix zones blend their snapshot by distance, and their fades finish in the configured time.
+- `UnbindRTPC()` no longer breaks other bindings.
+- `Update()` before `Init()` does nothing instead of crashing.
+- The installed CMake package works: all headers are installed and `find_package(Orpheus)` finds its targets.
+
 ## [0.0.9] - 2026-11-29
 
 ### Added

@@ -75,7 +75,7 @@ public:
   std::unique_ptr<MusicManager> musicManager;
 
   // RTPC bindings
-  std::vector<RTPCBinding> rtpcBindings;
+  std::vector<std::shared_ptr<RTPCBinding>> rtpcBindings;
 
   // Zone crossfading
   bool zoneCrossfadeEnabled = true;
@@ -101,9 +101,103 @@ public:
     NativeEngineHandle engineHandle{&engine};
     event = AudioEvent(engineHandle, bank);
     event.SetResourceProvider(provider);
+    event.SetBusRouter([this](AudioHandle h, const std::string &busName) {
+      Route(h, busName);
+    });
     musicManager = std::make_unique<MusicManager>(engineHandle, bank);
     musicManager->SetResourceProvider(provider);
+    musicManager->SetMixer(
+        [this](AudioHandle h, const std::string &busName) {
+          Route(h, busName);
+        },
+        [this](AudioHandle h, float gain) { SetHandleGain(h, gain); });
     hdrFilter = std::make_unique<HDRFilter>(&hdrMixer);
+    for (const char *name : {"Master", "SFX", "Music"})
+      buses[name] = std::make_shared<Bus>(name);
+    // Attach HDR filter to engine for loudness metering
+    engine.setGlobalFilter(0, hdrFilter.get());
+  }
+
+  Status FinishNativeInit(SoLoud::result r) {
+    if (r != SoLoud::SO_NO_ERROR) {
+      ORPHEUS_ERROR("SoLoud init failed with code: " << r);
+      return Error(ErrorCode::EngineInitFailed,
+                   "SoLoud init failed with code: " + std::to_string(r));
+    }
+    InitSubsystems();
+    ORPHEUS_INFO("Orpheus audio engine initialized");
+    return Ok();
+  }
+
+  void Route(AudioHandle h, const std::string &busName) {
+    auto it = buses.find(busName);
+    if (it == buses.end()) {
+      ORPHEUS_WARN("Bus not found: " << busName << "; using Master");
+      it = buses.find("Master");
+    }
+    it->second->AddHandle(GetEngineHandle(), h);
+  }
+
+  void SetHandleGain(AudioHandle h, float gain) {
+    for (auto &[_, bus] : buses)
+      if (bus->SetHandleGain(h, gain))
+        return;
+  }
+
+  // Silence voices that lost their real slot but still have a sound playing.
+  void StopVirtualizedVoices() {
+    for (size_t i = 0; i < voicePool.GetVoiceCount(); ++i) {
+      Voice *voice = voicePool.GetVoiceAt(i);
+      if (voice->IsVirtual() && voice->handle != 0) {
+        engine.stop(voice->handle);
+        voice->handle = 0;
+      }
+    }
+  }
+
+  // Master scales every other bus.
+  void UpdateBuses(float dt) {
+    auto &master = buses["Master"];
+    master->Update(dt);
+    for (auto &[_, bus] : buses)
+      if (bus != master)
+        bus->Update(dt, master->GetOutputGain());
+  }
+
+  // The last active listener wins, matching Update().
+  Vector3 GetListenerPosition() const {
+    Vector3 pos{0, 0, 0};
+    for (const auto &[_, l] : listeners)
+      if (l.active)
+        pos = {l.posX, l.posY, l.posZ};
+    return pos;
+  }
+
+  // Single place where a voice's gain and pitch are combined and applied.
+  void ApplyVoiceMix(const Voice &voice, const Vector3 &listenerPos) {
+    SetHandleGain(voice.handle,
+                  voice.GetDistanceGain(listenerPos) * voice.occlusionVolume);
+    engine.setRelativePlaySpeed(voice.handle,
+                                voice.basePitch * voice.dopplerPitch);
+  }
+
+  // Start the voice's current sound, fully mixed before it becomes audible.
+  Status StartVoice(Voice &voice, const Vector3 &listenerPos) {
+    auto found = bank.FindEvent(voice.eventName);
+    if (!found)
+      return found.GetError();
+    const auto &ed = found.Value();
+    const bool fromPlaylist =
+        voice.playlistIndex < static_cast<int>(voice.playlist.size());
+    auto played = event.TryPlayFromEvent(
+        fromPlaylist ? voice.playlist[voice.playlistIndex] : ed.path, ed, true);
+    if (!played)
+      return played.GetError();
+    voice.handle = played.Value();
+    voice.basePitch = engine.getRelativePlaySpeed(voice.handle);
+    ApplyVoiceMix(voice, listenerPos);
+    engine.setPause(voice.handle, false);
+    return Ok();
   }
 };
 
@@ -139,15 +233,6 @@ Status AudioManager::Init() {
 
   // InitSubsystems and buses can now run safely (mVoice is sized).
   pImpl->InitSubsystems();
-  CreateBus("Master");
-  CreateBus("SFX");
-  CreateBus("Music");
-  pImpl->event.SetBusRouter([this](AudioHandle h, const std::string &busName) {
-    if (pImpl->buses.count(busName)) {
-      pImpl->buses[busName]->AddHandle(pImpl->GetEngineHandle(), h);
-    }
-  });
-  pImpl->engine.setGlobalFilter(0, pImpl->hdrFilter.get());
 
   // Kick off async AudioWorklet chain.
   // The backend signals completion by writing to the shared g_initialized
@@ -169,34 +254,14 @@ Status AudioManager::Init() {
 
 #else
   // ── Native: synchronous init via default SoLoud backend ──────────────────
-  SoLoud::result r = pImpl->engine.init();
-  if (r != SoLoud::SO_NO_ERROR) {
-    ORPHEUS_ERROR("SoLoud init failed with code: " << r);
-    return Error(ErrorCode::EngineInitFailed,
-                 "SoLoud init failed with code: " + std::to_string(r));
-  }
-
-  // Initialize subsystems with valid engine handle
-  pImpl->InitSubsystems();
-
-  // Create default buses
-  CreateBus("Master");
-  CreateBus("SFX");
-  CreateBus("Music");
-
-  // Set up bus router for AudioEvent
-  pImpl->event.SetBusRouter([this](AudioHandle h, const std::string &busName) {
-    if (pImpl->buses.count(busName)) {
-      pImpl->buses[busName]->AddHandle(pImpl->GetEngineHandle(), h);
-    }
-  });
-
-  // Attach HDR filter to engine for loudness metering
-  pImpl->engine.setGlobalFilter(0, pImpl->hdrFilter.get());
-
-  ORPHEUS_INFO("Orpheus audio engine initialized");
-  return Ok();
+  return pImpl->FinishNativeInit(pImpl->engine.init());
 #endif
+}
+
+Status AudioManager::InitHeadless(uint32_t sampleRate, uint32_t bufferSize) {
+  return pImpl->FinishNativeInit(
+      pImpl->engine.init(SoLoud::Soloud::CLIP_ROUNDOFF,
+                         SoLoud::Soloud::NULLDRIVER, sampleRate, bufferSize, 2));
 }
 
 void AudioManager::Shutdown() {
@@ -209,8 +274,8 @@ void AudioManager::Shutdown() {
 }
 
 void AudioManager::Update(float dt) {
-  for (auto &[_, bus] : pImpl->buses)
-    bus->Update(dt);
+  if (!pImpl->musicManager)
+    return; // Init() has not succeeded yet
 
   // Get first listener position for voice pool and zones
   Vector3 listenerPos{0, 0, 0};
@@ -281,33 +346,9 @@ void AudioManager::Update(float dt) {
 
     // Handle voices that need to start playing
     if (voice->IsReal() && voice->handle == 0) {
-      // Logic to pick sound was done in PlayEvent, but if we looped/next-item,
-      // we need to pick it here if we just cleared the handle.
-
-      // Determine what to play
-      std::string soundToPlay = voice->eventName; // Default
-
-      // If playlist is active, pick safe sound
-      if (!voice->playlist.empty()) {
-        if (voice->playlistIndex < voice->playlist.size()) {
-          soundToPlay = voice->playlist[voice->playlistIndex];
-        }
-      }
-
-      // Find the event descriptor again to pass settings
-      auto eventResult =
-          pImpl->bank.FindEvent(voice->eventName); // Original event name
-      if (eventResult) {
-        const auto &ed = eventResult.Value();
-        if (!voice->playlist.empty()) {
-          voice->handle = pImpl->event.PlayFromEvent(soundToPlay, ed);
-        } else {
-          voice->handle = pImpl->event.Play(voice->eventName);
-        }
-      } else {
-        // Fallback if event somehow gone, shouldn't happen
-        voice->handle = pImpl->event.Play(voice->eventName);
-      }
+      auto started = pImpl->StartVoice(*voice, listenerPos);
+      if (!started)
+        ORPHEUS_WARN(started.GetError().What());
     }
     // Do not retry a missing/corrupt deferred resource every update.
     if (voice->IsReal() && voice->handle == 0) pImpl->voicePool.StopVoice(voice);
@@ -376,11 +417,14 @@ void AudioManager::Update(float dt) {
 
     // Update occlusion for real voices
     if (voice->IsReal() && voice->handle != 0) {
-      pImpl->occlusionProcessor.Update(*voice, listenerPos, dt);
-      pImpl->occlusionProcessor.ApplyDSP(pImpl->GetEngineHandle(), *voice);
+      if (voice->spatial) {
+        pImpl->occlusionProcessor.Update(*voice, listenerPos, dt);
+        pImpl->occlusionProcessor.ApplyDSP(pImpl->GetEngineHandle(), *voice);
+      }
 
       // Calculate and apply Doppler effect
-      if (pImpl->dopplerEnabled) {
+      voice->dopplerPitch = 1.0f;
+      if (pImpl->dopplerEnabled && voice->spatial) {
         // Get listener velocity
         Vector3 listenerVel{0, 0, 0};
         for (auto &[lid, l] : pImpl->listeners) {
@@ -421,11 +465,10 @@ void AudioManager::Update(float dt) {
           // Clamp to reasonable range
           pitch = std::max(0.5f, std::min(2.0f, pitch));
           voice->dopplerPitch = pitch;
-
-          // Apply pitch via SoLoud
-          pImpl->engine.setRelativePlaySpeed(voice->handle, pitch);
         }
       }
+
+      pImpl->ApplyVoiceMix(*voice, listenerPos);
 
       // Process markers
       double streamTime = pImpl->engine.getStreamTime(voice->handle);
@@ -448,26 +491,31 @@ void AudioManager::Update(float dt) {
 
   // Update ducking (sidechaining)
   pImpl->ducker.Update(dt, pImpl->buses, [this](const std::string &busName) {
-    // Check if any voices are active on this bus
-    // For now, check if bus has any active handles
     auto it = pImpl->buses.find(busName);
-    if (it == pImpl->buses.end()) {
-      return false;
-    }
-    // Check if engine has any active voices for this bus
-    // This is a simplified check - in practice you'd track voice count per bus
-    return pImpl->engine.getActiveVoiceCount() > 0;
+    return it != pImpl->buses.end() && it->second->HasActiveHandles();
   });
 
   // Update interactive music
   pImpl->musicManager->Update(dt);
   pImpl->event.Update();
 
+  // Last, so this frame's zone, snapshot, duck and voice changes all apply.
+  pImpl->UpdateBuses(dt);
+
   pImpl->engine.update3dAudio();
+}
+
+Result<VoiceID> AudioManager::PlayEvent(const std::string &name) {
+  return PlayVoice(name, {0, 0, 0}, false);
 }
 
 Result<VoiceID> AudioManager::PlayEvent(const std::string &name,
                                         Vector3 position) {
+  return PlayVoice(name, position, true);
+}
+
+Result<VoiceID> AudioManager::PlayVoice(const std::string &name,
+                                        const Vector3 &position, bool spatial) {
   auto eventResult = pImpl->bank.FindEvent(name);
   if (eventResult.IsError()) {
     return eventResult.GetError();
@@ -485,6 +533,7 @@ Result<VoiceID> AudioManager::PlayEvent(const std::string &name,
     return Error(ErrorCode::VoiceAllocationFailed, "Failed to allocate voice");
   }
 
+  voice->spatial = spatial;
   voice->volume = ed.volumeMin;
   voice->interval = ed.interval;
   voice->loopPlaylist = ed.loopPlaylist;
@@ -508,29 +557,24 @@ Result<VoiceID> AudioManager::PlayEvent(const std::string &name,
   } else {
     // Immediate playback
     // Decide which sound to play
-    std::string soundToPlay = name;
-
     if (!voice->playlist.empty()) {
       if (voice->playlistMode == PlaylistMode::Random) {
         std::uniform_int_distribution<size_t> dist(0,
                                                    voice->playlist.size() - 1);
         voice->playlistIndex = dist(s_RandomEngine);
-        soundToPlay = voice->playlist[voice->playlistIndex];
       } else {
         // Sequential / Shuffle (already shuffled)
         voice->playlistIndex = 0;
-        soundToPlay = voice->playlist[0];
       }
     }
 
     if (pImpl->voicePool.MakeReal(voice)) {
-      auto played = voice->playlist.empty() ? pImpl->event.TryPlay(name)
-                                          : pImpl->event.TryPlayFromEvent(soundToPlay, ed);
-      if (!played) {
+      pImpl->StopVirtualizedVoices(); // MakeReal may have stolen a slot
+      auto started = pImpl->StartVoice(*voice, pImpl->GetListenerPosition());
+      if (!started) {
         pImpl->voicePool.StopVoice(voice);
-        return played.GetError();
+        return started.GetError();
       }
-      voice->handle = played.Value();
     }
   }
 
@@ -582,7 +626,7 @@ void AudioManager::AddAudioZone(const std::string &eventName,
         auto result = this->PlayEventDirect(name);
         return result.ValueOr(0);
       },
-      [this](AudioHandle h, float v) { pImpl->engine.setVolume(h, v); },
+      [this](AudioHandle h, float v) { pImpl->SetHandleGain(h, v); },
       [this](AudioHandle h) { pImpl->engine.stop(h); },
       [this](AudioHandle h) { return pImpl->engine.isValidVoiceHandle(h); }));
 }
@@ -597,7 +641,7 @@ void AudioManager::AddAudioZone(const std::string &eventName,
         auto result = this->PlayEventDirect(name);
         return result.ValueOr(0);
       },
-      [this](AudioHandle h, float v) { pImpl->engine.setVolume(h, v); },
+      [this](AudioHandle h, float v) { pImpl->SetHandleGain(h, v); },
       [this](AudioHandle h) { pImpl->engine.stop(h); },
       [this](AudioHandle h) { return pImpl->engine.isValidVoiceHandle(h); },
       snapshotName,
@@ -706,7 +750,9 @@ void AudioManager::SetListenerOrientation(ListenerID id, const Vector3 &forward,
 }
 
 void AudioManager::CreateBus(const std::string &name) {
-  pImpl->buses[name] = std::make_shared<Bus>(name);
+  // Keep an existing bus: replacing it would orphan the sounds routed to it.
+  if (!pImpl->buses.count(name))
+    pImpl->buses[name] = std::make_shared<Bus>(name);
 }
 
 Result<std::shared_ptr<Bus>> AudioManager::GetBus(const std::string &name) {
@@ -752,7 +798,7 @@ void AudioManager::ResetEventVolume(const std::string &eventName,
     const auto &ed = eventResult.Value();
     const std::string &busName = ed.bus.empty() ? "Master" : ed.bus;
     if (pImpl->buses.count(busName)) {
-      pImpl->buses[busName]->SetTargetVolume(ed.volumeMin, fadeSeconds);
+      pImpl->buses[busName]->SetTargetVolume(1.0f, fadeSeconds);
     }
   }
 }
@@ -1006,9 +1052,20 @@ void AudioManager::UpdateMixZones(const Vector3 &listenerPos) {
 
   // Apply snapshot with blend factor
   if (bestZone) {
-    float blend = bestZone->GetBlendFactor();
-    ApplySnapshot(bestZone->GetSnapshotName(),
-                  blend * bestZone->GetFadeInTime());
+    const float blend = bestZone->GetBlendFactor();
+    auto snapshot = pImpl->snapshots.find(bestZone->GetSnapshotName());
+    if (snapshot != pImpl->snapshots.end()) {
+      for (const auto &[busName, state] : snapshot->second.GetStates()) {
+        auto bus = pImpl->buses.find(busName);
+        if (bus == pImpl->buses.end())
+          continue;
+        // Blend from the neutral mix (1.0, as restored on exit) to the snapshot.
+        const float target = 1.0f + (state.volume - 1.0f) * blend;
+        // Restarting an unchanged fade every frame would keep it from ending.
+        if (std::abs(bus->second->GetTargetVolume() - target) > 0.0001f)
+          bus->second->SetTargetVolume(target, bestZone->GetFadeInTime());
+      }
+    }
   }
 }
 
@@ -1044,6 +1101,17 @@ void AudioManager::UpdateReverbZones(const Vector3 &listenerPos) {
 // =============================================================================
 // Doppler API
 // =============================================================================
+
+void AudioManager::SetVoicePosition(VoiceID id, const Vector3 &position) {
+  for (size_t i = 0; i < pImpl->voicePool.GetVoiceCount(); ++i) {
+    Voice *voice = pImpl->voicePool.GetVoiceAt(i);
+    if (voice && voice->id == id) {
+      voice->position = position;
+      voice->spatial = true;
+      return;
+    }
+  }
+}
 
 void AudioManager::SetVoiceVelocity(VoiceID id, const Vector3 &velocity) {
   for (size_t i = 0; i < pImpl->voicePool.GetVoiceCount(); ++i) {
@@ -1123,25 +1191,20 @@ void AudioManager::BindRTPC(const std::string &paramName,
                             const RTPCCurve &curve,
                             std::function<void(float)> callback) {
   // Create binding
-  RTPCBinding binding;
-  binding.parameterName = paramName;
-  binding.curve = curve;
-  binding.callback = std::move(callback);
+  auto binding = std::make_shared<RTPCBinding>();
+  binding->parameterName = paramName;
+  binding->curve = curve;
+  binding->callback = std::move(callback);
   pImpl->rtpcBindings.push_back(binding);
 
   // Get or create parameter and bind to it
   Parameter *param = GetParam(paramName);
   if (param) {
-    // Capture the binding index
-    size_t bindingIndex = pImpl->rtpcBindings.size() - 1;
-    param->Bind([this, bindingIndex](float value) {
-      if (bindingIndex < pImpl->rtpcBindings.size()) {
-        auto &b = pImpl->rtpcBindings[bindingIndex];
-        float output = b.curve.Evaluate(value);
-        if (b.callback) {
-          b.callback(output);
-        }
-      }
+    // Expires once UnbindRTPC drops the binding, turning this into a no-op.
+    param->Bind([weak = std::weak_ptr<RTPCBinding>(binding)](float value) {
+      auto b = weak.lock();
+      if (b && b->callback)
+        b->callback(b->curve.Evaluate(value));
     });
   }
 }
@@ -1149,8 +1212,8 @@ void AudioManager::BindRTPC(const std::string &paramName,
 void AudioManager::UnbindRTPC(const std::string &paramName) {
   pImpl->rtpcBindings.erase(
       std::remove_if(pImpl->rtpcBindings.begin(), pImpl->rtpcBindings.end(),
-                     [&paramName](const RTPCBinding &b) {
-                       return b.parameterName == paramName;
+                     [&paramName](const auto &b) {
+                       return b->parameterName == paramName;
                      }),
       pImpl->rtpcBindings.end());
 }
