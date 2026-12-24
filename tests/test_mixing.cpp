@@ -1,6 +1,7 @@
 // End-to-end mixing tests: they compare output levels against a full-volume
 // reference.
 #include "mixing_harness.h"
+#include <catch2/generators/catch_generators.hpp>
 
 using namespace MixTest;
 
@@ -287,4 +288,108 @@ TEST_CASE("Update is safe before Init and after Shutdown", "[mixing]") {
   REQUIRE(g.audio.PlayEvent("sfx"));
   g.audio.Shutdown();
   g.audio.Update(0.01f);
+}
+
+TEST_CASE("Only sounds count as playing, not buses or reverbs", "[mixing]") {
+  Game g;
+  g.Add("sfx", "SFX");
+  g.Add("tune", "Music");
+  REQUIRE(g.audio.CreateReverbBus("hall", ReverbPreset::Hall));
+  g.Render(512);
+  CHECK(g.audio.GetPlayingSoundCount() == 0);
+
+  const auto handle = g.audio.PlayEventDirect("sfx");
+  REQUIRE(handle);
+  REQUIRE(g.audio.PlayEvent("sfx"));
+  REQUIRE(g.audio.GetMusicManager().TryPlaySegment("tune", 0));
+  g.Step(0.01f);
+  CHECK(g.audio.GetPlayingSoundCount() == 3);
+  CHECK(g.audio.GetPlayingSoundCount() == g.Sounds().size());
+
+  g.audio.StopSound(handle.Value());
+  CHECK_FALSE(g.audio.IsSoundPlaying(handle.Value()));
+  CHECK(g.audio.GetPlayingSoundCount() == 2);
+}
+
+TEST_CASE("Output volume scales everything at once", "[mixing]") {
+  const float ref = Reference();
+  Game g;
+  g.Add("sfx", "SFX");
+  CHECK(g.audio.GetOutputVolume() == 1.0f);
+  REQUIRE(g.audio.PlayEvent("sfx"));
+  g.Step(0.01f);
+  g.audio.SetOutputVolume(0.5f);
+  CHECK(g.audio.GetOutputVolume() == 0.5f);
+  CHECK(g.Peak() / ref == Level(0.5f));
+  g.audio.SetOutputVolume(-1.0f);
+  CHECK(g.audio.GetOutputVolume() == 0.0f);
+  CHECK(g.Peak() == Level(0));
+}
+
+TEST_CASE("Direct sounds take volume, pan and looping", "[mixing]") {
+  const float ref = Reference();
+  Game g;
+  g.Add("sfx", "SFX", 0.8f);
+  g.Add("blip", "SFX", 1, 1, "short.wav");
+
+  const auto sfx = g.audio.PlayEventDirect("sfx");
+  REQUIRE(sfx);
+  const auto handle = sfx.Value();
+  CHECK(g.audio.IsSoundPlaying(handle));
+  CHECK(g.audio.GetSoundVolume(handle) == Approx(0.8f));
+  g.audio.SetSoundVolume(handle, 0.5f);
+  CHECK(g.audio.GetSoundVolume(handle) == Approx(0.5f));
+  CHECK(g.Peak() / ref == Level(0.5f));
+
+  g.audio.SetSoundPan(handle, -1.0f);
+  CHECK(g.Peak(1) == Level(0));
+  CHECK(g.Peak(0) > 0.01f);
+
+  const auto blip = g.audio.PlayEventDirect("blip");
+  REQUIRE(blip);
+  SECTION("ends") {
+    g.Render(8192); // more than its 0.05 s
+    CHECK_FALSE(g.audio.IsSoundPlaying(blip.Value()));
+    CHECK(g.audio.GetSoundVolume(blip.Value()) == 0.0f);
+  }
+  SECTION("loops") {
+    g.audio.SetSoundLooping(blip.Value(), true);
+    g.Render(8192);
+    CHECK(g.audio.IsSoundPlaying(blip.Value()));
+  }
+}
+
+TEST_CASE("Backend info describes the opened output", "[mixing]") {
+  Game g;
+  const auto info = g.audio.GetBackendInfo();
+  CHECK_FALSE(info.name.empty());
+  CHECK(info.sampleRate == kRate);
+  CHECK(info.channels == 2);
+}
+
+TEST_CASE("Output and sound calls are safe before Init", "[mixing]") {
+  AudioManager audio;
+  CHECK(audio.GetOutputVolume() == -1.0f);
+  CHECK(audio.GetBackendInfo().name.empty());
+  CHECK(audio.GetPlayingSoundCount() == 0);
+  CHECK_FALSE(audio.IsSoundPlaying(1));
+  audio.SetOutputVolume(0.5f);
+  audio.StopSound(1);
+  audio.SetSoundVolume(1, 0.5f);
+  audio.SetSoundPan(1, 0.5f);
+  audio.SetSoundLooping(1, true);
+  CHECK(audio.GetSoundVolume(1) == 0.0f);
+}
+
+TEST_CASE("CheckSound decodes without playing", "[mixing]") {
+  const auto wav = Wav(Square(0.1f));
+  const bool stream = GENERATE(false, true);
+  CHECK(AudioManager::CheckSound(wav.data(), wav.size(), stream));
+
+  const std::vector<unsigned char> junk(256, 0x5a);
+  const auto bad = AudioManager::CheckSound(junk.data(), junk.size(), stream);
+  REQUIRE_FALSE(bad);
+  CHECK(bad.GetError().Code() == ErrorCode::InvalidFormat);
+
+  CHECK_FALSE(AudioManager::CheckSound(nullptr, 0, stream));
 }

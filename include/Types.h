@@ -7,6 +7,9 @@
  */
 #pragma once
 
+#include <cstdint>
+#include <string>
+
 namespace Orpheus {
 
 /**
@@ -26,6 +29,15 @@ struct Vector3 {
   float x; ///< X coordinate
   float y; ///< Y coordinate
   float z; ///< Z coordinate
+};
+
+/**
+ * @brief The audio backend an AudioManager opened.
+ */
+struct BackendInfo {
+  std::string name;        ///< Backend name, such as "CoreAudio"
+  uint32_t sampleRate = 0; ///< Output sample rate in Hz
+  uint32_t channels = 0;   ///< Output channel count
 };
 
 } // namespace Orpheus

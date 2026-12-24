@@ -201,6 +201,6 @@ open build/coverage/html/index.html
 
 ## License
 
-MIT
+[MIT](LICENSE)
 
 
