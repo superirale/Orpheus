@@ -7,8 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.12] - 2026-12-24
+
 ### Added
 - The full MIT license text, in the repository and in the release packages.
+- `AudioManager::SetOutputVolume()` and `GetOutputVolume()` for the volume of the whole output, applied at once after every bus.
+- `AudioManager::GetBackendInfo()` with the backend name, sample rate and channel count.
+- `AudioManager::GetPlayingSoundCount()`, which counts events, direct sounds and music but not buses, so it is 0 once every sound has ended.
+- `IsSoundPlaying()`, `StopSound()`, `SetSoundVolume()`, `GetSoundVolume()`, `SetSoundPan()` and `SetSoundLooping()` for handles from `PlayEventDirect()`.
+- `AudioManager::CheckSound()` to check that encoded audio can be decoded, without playing it.
+
+With these, games no longer need `GetNativeEngine()` and SoLoud's headers for these tasks.
+
+### Fixed
+- **Web**: `Init()` creates the mutex that keeps engine calls and AudioWorklet mixing apart. Before, every call raced the mixer, and debug builds aborted.
+- The voice that feeds a reverb bus can no longer be stolen.
 
 ## [0.0.11] - 2026-12-24
 

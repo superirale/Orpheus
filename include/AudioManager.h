@@ -10,6 +10,8 @@
 #pragma once
 #include "ResourceProvider.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -986,6 +988,104 @@ public:
    * @return Reference to the MusicManager instance.
    */
   [[nodiscard]] MusicManager &GetMusicManager();
+
+  /// @}
+
+  /// @name Output and Sound Handles
+  /// @{
+
+  /**
+   * @brief Set the volume of the whole output, applied after every bus.
+   *
+   * Unlike the `Master` bus, this changes at once and is meant for
+   * settings such as a global mute or lower volume while the game is in the
+   * background. Does nothing before Init().
+   *
+   * @param volume Linear gain, 0 or more.
+   */
+  void SetOutputVolume(float volume);
+
+  /**
+   * @brief Get the volume set with SetOutputVolume().
+   * @return Linear gain, or -1 before Init().
+   */
+  [[nodiscard]] float GetOutputVolume() const;
+
+  /**
+   * @brief Get the audio backend that Init() opened.
+   * @return Backend name, sample rate and channel count; empty before Init().
+   */
+  [[nodiscard]] BackendInfo GetBackendInfo() const;
+
+  /**
+   * @brief Count the sounds the mixer is playing.
+   *
+   * Counts events, direct sounds and music, playing or paused. Buses and
+   * the voices Orpheus uses inside its reverbs are not counted, so the
+   * result is 0 once every sound has ended.
+   *
+   * @return Number of playing sounds.
+   */
+  [[nodiscard]] uint32_t GetPlayingSoundCount() const;
+
+  /**
+   * @brief Check whether a sound from PlayEventDirect() is still playing.
+   * @param handle Handle of the sound.
+   * @return False once it has ended or been stopped.
+   */
+  [[nodiscard]] bool IsSoundPlaying(AudioHandle handle) const;
+
+  /**
+   * @brief Stop a sound from PlayEventDirect() at once.
+   * @param handle Handle of the sound. Ended sounds are ignored.
+   */
+  void StopSound(AudioHandle handle);
+
+  /**
+   * @brief Set the volume of a sound from PlayEventDirect().
+   *
+   * Replaces the volume the event gave it; the sound's bus still applies.
+   *
+   * @param handle Handle of the sound.
+   * @param volume Linear gain, 0 or more.
+   */
+  void SetSoundVolume(AudioHandle handle, float volume);
+
+  /**
+   * @brief Get the volume of a sound from PlayEventDirect().
+   * @param handle Handle of the sound.
+   * @return Linear gain, or 0 if the sound has ended.
+   */
+  [[nodiscard]] float GetSoundVolume(AudioHandle handle) const;
+
+  /**
+   * @brief Pan a sound from PlayEventDirect() between left and right.
+   * @param handle Handle of the sound.
+   * @param pan -1 for left, 0 for center, 1 for right.
+   */
+  void SetSoundPan(AudioHandle handle, float pan);
+
+  /**
+   * @brief Make a sound from PlayEventDirect() loop or stop looping.
+   * @param handle Handle of the sound.
+   * @param looping True to loop until stopped.
+   */
+  void SetSoundLooping(AudioHandle handle, bool looping);
+
+  /**
+   * @brief Check that encoded audio can be played.
+   *
+   * Decodes the data the way an event would, without playing it.
+   *
+   * @param data Encoded WAV, Ogg Vorbis, MP3 or FLAC data. It is not copied
+   * and need only live for the call.
+   * @param size Size of the data in bytes.
+   * @param stream True to check it as a streamed sound, false as one
+   * decoded in full.
+   * @return Ok, or InvalidFormat if it cannot be decoded or has no length.
+   */
+  [[nodiscard]] static Status CheckSound(const unsigned char *data,
+                                         std::size_t size, bool stream);
 
   /// @}
 

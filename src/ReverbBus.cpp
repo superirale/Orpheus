@@ -85,6 +85,7 @@ bool ReverbBus::Init(NativeEngineHandle engine,
   impl.receiver.mBaseSamplerate = rate;
   const auto input = impl.bus->play(impl.receiver);
   soloudEngine->setPanAbsolute(input, 1, 1);
+  soloudEngine->setProtectVoice(input, true); // internal, not a sound
   Detail::SetSpeakers(*soloudEngine, impl.busHandle,
                       Detail::ReverbSpeakers(soloudEngine->getBackendChannels()));
   if (output)

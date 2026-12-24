@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <random>
@@ -26,7 +27,9 @@
 #include <unordered_set>
 
 #include <soloud_biquadresonantfilter.h>
+#include <soloud_thread.h>
 #include <soloud_wav.h>
+#include <soloud_wavstream.h>
 
 #ifdef __EMSCRIPTEN__
 // Forward-declare the AudioWorklet backend at global scope so it gets the
@@ -514,6 +517,13 @@ Status AudioManager::Init(SpeakerLayout layout) {
     constexpr unsigned int kWebAudioQuantum = 128;
     pImpl->engine.postinit_internal(44100, kWebAudioQuantum, 0, 2);
   }
+  // Soloud::init() is skipped here, and it is the only place SoLoud creates
+  // the mutex that keeps engine calls and the AudioWorklet's mixing apart.
+  // Emscripten busy-waits for a contended lock on the main thread and in
+  // audio worklets, so a pthread mutex works on both sides. Soloud::deinit()
+  // frees it.
+  if (!pImpl->engine.mAudioThreadMutex)
+    pImpl->engine.mAudioThreadMutex = SoLoud::Thread::createMutex();
 
   namespace em = SoLoud; // alias for readability below
 
@@ -1664,6 +1674,107 @@ void AudioManager::SetVoiceCenterBias(AudioHandle handle, float centerBias) {
   pImpl->ChangeSpeakers(handle, [&](VoiceSpeakers &speakers) {
     speakers.centerBias = std::clamp(centerBias, 0.0f, 1.0f);
   });
+}
+
+// =============================================================================
+// Output and Sound Handles
+// =============================================================================
+
+void AudioManager::SetOutputVolume(float volume) {
+  if (pImpl->IsInitialized() && std::isfinite(volume))
+    pImpl->engine.setGlobalVolume(std::max(0.0f, volume));
+}
+
+float AudioManager::GetOutputVolume() const {
+  return pImpl->IsInitialized() ? pImpl->engine.getGlobalVolume() : -1.0f;
+}
+
+BackendInfo AudioManager::GetBackendInfo() const {
+  BackendInfo info;
+  if (!pImpl->IsInitialized())
+    return info;
+  auto &engine = pImpl->engine;
+  if (const char *name = engine.getBackendString())
+    info.name = name;
+  info.sampleRate = engine.getBackendSamplerate();
+  info.channels = engine.getBackendChannels();
+  return info;
+}
+
+uint32_t AudioManager::GetPlayingSoundCount() const {
+  if (!pImpl->IsInitialized())
+    return 0;
+  // Buses and reverb inputs are protected voices; sounds never are.
+  auto &engine = pImpl->engine;
+  uint32_t count = 0;
+  engine.lockAudioMutex_internal();
+  for (unsigned int slot = 0; slot < engine.mHighestVoice; ++slot) {
+    const auto *voice = engine.mVoice[slot];
+    if (voice && !(voice->mFlags & SoLoud::AudioSourceInstance::PROTECTED))
+      ++count;
+  }
+  engine.unlockAudioMutex_internal();
+  return count;
+}
+
+bool AudioManager::IsSoundPlaying(AudioHandle handle) const {
+  return pImpl->IsInitialized() && handle != 0 &&
+         pImpl->engine.isValidVoiceHandle(handle);
+}
+
+void AudioManager::StopSound(AudioHandle handle) {
+  if (IsSoundPlaying(handle))
+    pImpl->engine.stop(handle);
+}
+
+void AudioManager::SetSoundVolume(AudioHandle handle, float volume) {
+  if (IsSoundPlaying(handle) && std::isfinite(volume))
+    pImpl->engine.setVolume(handle, std::max(0.0f, volume));
+}
+
+float AudioManager::GetSoundVolume(AudioHandle handle) const {
+  return IsSoundPlaying(handle) ? pImpl->engine.getVolume(handle) : 0.0f;
+}
+
+void AudioManager::SetSoundPan(AudioHandle handle, float pan) {
+  if (IsSoundPlaying(handle) && std::isfinite(pan))
+    pImpl->engine.setPan(handle, std::clamp(pan, -1.0f, 1.0f));
+}
+
+void AudioManager::SetSoundLooping(AudioHandle handle, bool looping) {
+  if (IsSoundPlaying(handle))
+    pImpl->engine.setLooping(handle, looping);
+}
+
+Status AudioManager::CheckSound(const unsigned char *data, std::size_t size,
+                                bool stream) {
+  if (!data || size == 0)
+    return Error(ErrorCode::InvalidFormat, "audio data is empty");
+  if (size > std::numeric_limits<unsigned int>::max())
+    return Error(ErrorCode::InvalidFormat, "audio data is too large");
+  // Neither copies nor takes ownership; the data outlives the decoder.
+  auto *bytes = const_cast<unsigned char *>(data);
+  const auto length = static_cast<unsigned int>(size);
+  SoLoud::result result;
+  double seconds = 0;
+  if (stream) {
+    SoLoud::WavStream sound;
+    result = sound.loadMem(bytes, length, false, false);
+    seconds = result == SoLoud::SO_NO_ERROR ? sound.getLength() : 0;
+  } else {
+    SoLoud::Wav sound;
+    result = sound.loadMem(bytes, length, false, false);
+    seconds = result == SoLoud::SO_NO_ERROR ? sound.getLength() : 0;
+  }
+  if (result == SoLoud::FILE_LOAD_FAILED)
+    return Error(ErrorCode::InvalidFormat,
+                 "not a decodable WAV/OGG/MP3/FLAC file");
+  if (result != SoLoud::SO_NO_ERROR)
+    return Error(ErrorCode::InvalidFormat,
+                 "decoding failed with code " + std::to_string(result));
+  if (!std::isfinite(seconds) || seconds <= 0)
+    return Error(ErrorCode::InvalidFormat, "decoded to zero or invalid length");
+  return Ok();
 }
 
 // =============================================================================
