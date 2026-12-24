@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(Orpheus 
-    VERSION 0.0.9
+    VERSION 0.0.10
     DESCRIPTION "Audio management library built on SoLoud"
     LANGUAGES C CXX
 )
@@ -223,6 +223,14 @@ if(NOT SOLOUD_FOUND_SYSTEM AND NOT soloud_FOUND)
             find_library(COREAUDIO_FRAMEWORK CoreAudio)
             find_library(AUDIOTOOLBOX_FRAMEWORK AudioToolbox)
             target_link_libraries(soloud_fetched PUBLIC ${COREAUDIO_FRAMEWORK} ${AUDIOTOOLBOX_FRAMEWORK})
+            if(NOT IOS)
+                # This miniaudio cannot load the frameworks at run time on
+                # current macOS. It is needed for more than two channels.
+                target_compile_definitions(soloud_fetched PRIVATE MA_NO_RUNTIME_LINKING)
+                find_library(COREFOUNDATION_FRAMEWORK CoreFoundation)
+                find_library(AUDIOUNIT_FRAMEWORK AudioUnit)
+                target_link_libraries(soloud_fetched PUBLIC ${COREFOUNDATION_FRAMEWORK} ${AUDIOUNIT_FRAMEWORK})
+            endif()
         elseif(WIN32)
             target_compile_definitions(soloud_fetched PRIVATE WITH_WASAPI WITH_MINIAUDIO)
         elseif(ANDROID)

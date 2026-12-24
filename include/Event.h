@@ -67,6 +67,8 @@ public:
   Result<AudioHandle> TryPlayFromEvent(const std::string& path, const EventDescriptor& descriptor, bool startPaused = false);
   void Update(); // releases finished sources/readers; called by AudioManager
   void StopAll();
+  // Bytes of decoded audio held by playing sounds.
+  [[nodiscard]] std::size_t GetMemoryUsage() const;
 
   /**
    * @brief Play an audio event.

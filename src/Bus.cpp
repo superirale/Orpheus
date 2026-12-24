@@ -1,6 +1,7 @@
 #include "../include/Bus.h"
 
 #include "BusFilters_Internal.h"
+#include "MixLoad_Internal.h"
 
 #include <soloud.h>
 #include <soloud_bus.h>
@@ -109,9 +110,12 @@ Bus::Bus(Bus &&) noexcept = default;
 Bus &Bus::operator=(Bus &&) noexcept = default;
 
 void Bus::Attach(NativeEngineHandle engine, std::shared_ptr<Bus> parent,
-                 std::shared_ptr<Detail::ReverbSend> send) {
+                 std::shared_ptr<Detail::ReverbSend> send,
+                 Detail::MixLoad *load) {
   Detach();
   auto &impl = *m_Impl;
+  if (load)
+    impl.bus = std::make_unique<Detail::MeteredBus>(load);
   impl.engine = static_cast<SoLoud::Soloud *>(engine.ptr);
   impl.parent = std::move(parent);
   impl.send = std::move(send);
@@ -144,9 +148,14 @@ void Bus::AddHandle(NativeEngineHandle engine, AudioHandle h) {
     Attach(engine);
   m_Impl->EnsurePlaying();
   const auto handle = static_cast<SoLoud::handle>(h);
+  auto &soloud = *m_Impl->engine;
+  if (const auto channels = soloud.getBackendChannels(); channels > 2)
+    Detail::SetSpeakers(
+        soloud, handle,
+        Detail::FrontSpeakers(Detail::SourceChannels(soloud, handle), channels,
+                              Detail::kHalfPower, Detail::kHalfPower));
   m_Impl->bus->annexSound(handle);
-  m_Impl->handles.push_back(
-      {handle, m_Impl->engine->getVolume(handle), 1.0f, false});
+  m_Impl->handles.push_back({handle, soloud.getVolume(handle), 1.0f, false});
 }
 
 bool Bus::SetHandleGain(AudioHandle h, float gain) {

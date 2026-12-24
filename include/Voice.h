@@ -17,6 +17,7 @@
 
 #include "DistanceCurve.h"
 #include "SoundBank.h"
+#include "SurroundAudio.h"
 #include "Types.h"
 
 namespace Orpheus {
@@ -82,6 +83,11 @@ struct Voice {
   bool spatial = true;               ///< false = 2D: ignores position entirely
   float basePitch = 1.0f;            ///< Pitch chosen by the event
   float dopplerPitch = 1.0f;         ///< Calculated Doppler pitch multiplier
+  /// @}
+
+  /// @name Speakers
+  /// @{
+  VoiceSpeakers speakers; ///< Set by the user; the rest follows the position
   /// @}
 
   /// @name Volume and Audibility

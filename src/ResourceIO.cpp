@@ -72,6 +72,11 @@ Result<std::shared_ptr<ReaderFile>> Open(const std::string &path,
   }
 }
 
+std::size_t DecodedBytes(const SoLoud::Wav &wav) {
+  return static_cast<std::size_t>(wav.mSampleCount) * wav.mChannels *
+         sizeof(float);
+}
+
 // SoLoud has no Opus support, so decode up front and play the samples.
 Result<LoadedSound> LoadOpus(const std::string &path,
                              const ResourceProvider &provider) {
@@ -95,6 +100,7 @@ Result<LoadedSound> LoadOpus(const std::string &path,
                    48000.0f, 2, true);
   LoadedSound sound;
   sound.length = wav->getLength();
+  sound.bytes = DecodedBytes(*wav);
   sound.source = std::move(wav);
   return sound;
 }
@@ -148,6 +154,7 @@ Result<LoadedSound> LoadSound(const std::string &path, bool stream,
     auto wav = std::make_shared<SoLoud::Wav>();
     code = reader ? wav->loadFile(reader.get()) : wav->load(path.c_str());
     duration = wav->getLength();
+    sound.bytes = DecodedBytes(*wav);
     sound.source = std::move(wav);
   }
   if (code != SoLoud::SO_NO_ERROR || (reader && reader->Failed()) ||

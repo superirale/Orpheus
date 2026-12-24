@@ -20,6 +20,7 @@ namespace Orpheus {
 struct BusImpl;
 namespace Detail {
 class ReverbSend;
+class MixLoad;
 }
 
 /**
@@ -64,9 +65,12 @@ public:
    * @param engine Native engine handle (must be initialized).
    * @param parent Bus this one plays into, or nullptr for the engine output.
    * @param send Collects positional sounds for the reverbs (may be null).
+   * @param load Measures the mixing time of the bus and all it contains (may
+   * be null).
    */
   void Attach(NativeEngineHandle engine, std::shared_ptr<Bus> parent = nullptr,
-              std::shared_ptr<Detail::ReverbSend> send = nullptr);
+              std::shared_ptr<Detail::ReverbSend> send = nullptr,
+              Detail::MixLoad *load = nullptr);
 
   /**
    * @brief Stop the native bus and forget the engine. Called by AudioManager

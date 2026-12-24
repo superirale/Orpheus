@@ -14,6 +14,7 @@
 
 #include "../include/Compressor.h"
 #include "../include/ConvolutionReverb.h"
+#include "Speakers_Internal.h"
 
 #include <algorithm>
 #include <array>
@@ -64,10 +65,22 @@ public:
       m_Block[0][i] = m_Data[0][at];
       m_Block[1][i] = m_Data[1][at];
     }
-    float *right = channels > 1 ? buffer + samples : buffer;
-    for (ConvolutionReverb *reverb : convolutions)
-      reverb->AddWet(m_Block[0].data(), m_Block[1].data(), buffer, right,
-                     samples);
+    if (channels <= 2) {
+      float *right = channels > 1 ? buffer + samples : buffer;
+      for (ConvolutionReverb *reverb : convolutions)
+        reverb->AddWet(m_Block[0].data(), m_Block[1].data(), buffer, right,
+                       samples);
+    } else if (!convolutions.empty()) {
+      m_Wet[0].assign(samples, 0.0f);
+      m_Wet[1].assign(samples, 0.0f);
+      for (ConvolutionReverb *reverb : convolutions)
+        reverb->AddWet(m_Block[0].data(), m_Block[1].data(), m_Wet[0].data(),
+                       m_Wet[1].data(), samples);
+      const auto speakers = ReverbSpeakers(channels);
+      for (unsigned int c = 0; c < channels; ++c)
+        for (unsigned int i = 0; i < samples; ++i)
+          buffer[c * samples + i] += m_Wet[c % 2][i] * speakers.gains[c];
+    }
 
     m_Position += samples;
     // Clear what ReadPrevious() can no longer reach, ready for reuse.
@@ -86,7 +99,7 @@ private:
 
   std::array<std::vector<float>, 2> m_Data{std::vector<float>(kCapacity),
                                            std::vector<float>(kCapacity)};
-  std::array<std::vector<float>, 2> m_Block;
+  std::array<std::vector<float>, 2> m_Block, m_Wet;
   std::uint64_t m_Position = kCapacity;
 };
 
@@ -128,18 +141,35 @@ public:
   SoLoud::FilterInstance *createInstance() override { return new Instance; }
 };
 
-/// Copies a bus's signal to the ReverbSend and leaves it unchanged.
+/// Copies a bus's signal to the ReverbSend, mixed down to stereo and without
+/// the LFE, and leaves it unchanged.
 class TapFilter : public SoLoud::Filter {
   struct Instance : GainInstance {
     explicit Instance(ReverbSend *send) : send(send) {}
     void filter(float *buffer, unsigned int samples, unsigned int channels,
                 float, double time) override {
       const auto [from, to] = NextGain(time);
-      if (send)
+      if (!send)
+        return;
+      if (channels <= 2) {
         send->Add(buffer, channels > 1 ? buffer + samples : buffer, samples,
                   from, to);
+        return;
+      }
+      for (unsigned int side = 0; side < 2; ++side) {
+        auto &mix = stereo[side];
+        mix.assign(buffer + side * samples, buffer + (side + 1) * samples);
+        const bool center = channels >= 6;
+        for (unsigned int i = 0; center && i < samples; ++i)
+          mix[i] += kHalfPower * buffer[2 * samples + i];
+        for (unsigned int c = (center ? 4 : 2) + side; c < channels; c += 2)
+          for (unsigned int i = 0; i < samples; ++i)
+            mix[i] += buffer[c * samples + i];
+      }
+      send->Add(stereo[0].data(), stereo[1].data(), samples, from, to);
     }
     ReverbSend *send;
+    std::array<std::vector<float>, 2> stereo;
   };
 
 public:

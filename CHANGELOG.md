@@ -7,14 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.10] - 2026-12-24
+
 ### Added
 - `AudioManager::InitHeadless()` for running without an audio device, and mixing tests that use it.
 - `AudioManager::SetVoicePosition()`, which was documented but missing.
 - Positional sounds pan left and right with the listener's position and orientation.
 - Opus events and decoding with `-DORPHEUS_ENABLE_OPUS=ON` (needs opusfile).
 - CI builds and runs a small project against the installed package.
+- 5.1, 7.1 and mono output with `Init(layout)` and `InitHeadless(rate, buffer, layout)`. Stereo stays the default.
 
 ### Changed
+- Overlapping reverb zones follow their priorities; before, priorities were ignored. Zones of equal priority still play together.
+- `AudioStats::cpuUsage` is the measured mixing load and `memoryUsed` the size of decoded sounds and impulse responses; both were guesses based on the voice count.
+- `SurroundPanner` pans between the two nearest speakers instead of spreading over most of them, and `ApplyCenterBias()` keeps the power constant.
 - `PlayEvent(name)` without a position is now 2D. `PlayEvent(name, position)` fades with distance up to `maxDistance`; pass a position to keep occlusion and Doppler.
 - `Master` volume now scales every other bus.
 - `MusicManager` playback goes through the `Music` bus, or the event's own bus if it names another one.
@@ -26,8 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ReverbBus::SendToReverb()`, which never did anything, is deprecated.
 - Up to `SetMaxVoices()` voices are really mixed; SoLoud used to stop at 16.
 - `SoundBank.h` no longer includes nlohmann/json, so users of the library don't need it.
+- **macOS**: programs that link the prebuilt library without CMake also need `-framework CoreFoundation -framework AudioUnit`, besides CoreAudio and AudioToolbox.
 
 ### Fixed
+- `SetVoiceSurroundGains()` reaches the center, LFE and surround speakers, and is no longer undone by the next `Update()` for positional sounds. `SetVoiceLFEGain()` and `SetVoiceCenterBias()` work. All three accept voice IDs from `PlayEvent()`.
 - Bus volumes, snapshots and ducking now affect sounds started with `PlayEvent()`.
 - Events play on the bus named in their descriptor instead of always using `Master`.
 - Doppler multiplies the event's pitch instead of replacing it.

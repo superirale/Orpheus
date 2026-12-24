@@ -80,13 +80,13 @@ int main(int argc, char **argv) {
       SurroundPanner::CalculateGains(0.0f,  // Center (L-R)
                                      -0.5f, // Slightly front
                                      0.0f,  // No vertical
-                                     SpeakerLayout::Surround71);
+                                     audio.GetSpeakerLayout());
 
   // Add subtle LFE for warmth
-  LFERouter::ApplyLFE(musicGains, 0.3f, SpeakerLayout::Surround71);
+  LFERouter::ApplyLFE(musicGains, 0.3f, audio.GetSpeakerLayout());
 
   audio.SetVoiceSurroundGains(musicHandle, musicGains);
-  std::cout << "Playing music with 7.1 surround panning...\n";
+  std::cout << "Playing music from the front center...\n";
 
   // ============ CREATE SNAPSHOTS ============
   // Cave snapshot - quieter music

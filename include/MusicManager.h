@@ -97,6 +97,8 @@ public:
                 std::function<void(AudioHandle, float)> setGain);
   // Last synchronous or queued loading failure; cleared by a successful load.
   std::optional<Error> GetLastError() const;
+  // Bytes of decoded audio held by playing music and stingers.
+  [[nodiscard]] std::size_t GetMemoryUsage() const;
 
   /**
    * @brief Queue a segment to play at the next sync point.

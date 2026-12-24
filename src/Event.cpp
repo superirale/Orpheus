@@ -132,6 +132,13 @@ AudioHandle AudioEvent::PlayFromEvent(const std::string &path,
   return result.Value();
 }
 
+std::size_t AudioEvent::GetMemoryUsage() const {
+  std::size_t bytes = 0;
+  for (const auto &playing : m_Impl->activeSounds)
+    bytes += playing.sound.bytes;
+  return bytes;
+}
+
 NativeFilterHandle AudioEvent::GetOcclusionFilter() {
   return NativeFilterHandle{&m_Impl->occlusionFilter};
 }

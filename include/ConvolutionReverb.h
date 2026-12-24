@@ -115,6 +115,11 @@ public:
    */
   void Reset();
 
+  /**
+   * @brief Bytes used by the impulse response and its input history.
+   */
+  [[nodiscard]] size_t GetMemoryUsage() const;
+
 private:
   /// Split-complex spectrum. Real signals only need the first half + 1 bins.
   struct Spectrum {

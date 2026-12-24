@@ -213,4 +213,13 @@ void ConvolutionReverb::Transform(std::vector<float> &re,
   }
 }
 
+size_t ConvolutionReverb::GetMemoryUsage() const {
+  size_t samples = 0;
+  for (const auto &channel : m_Channels)
+    for (const auto *spectra : {&channel.ir, &channel.history})
+      for (const auto &spectrum : *spectra)
+        samples += spectrum.re.size() + spectrum.im.size();
+  return samples * sizeof(float);
+}
+
 } // namespace Orpheus

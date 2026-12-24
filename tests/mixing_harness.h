@@ -82,7 +82,7 @@ struct Game {
   ListenerID listener = 0;
   std::map<std::string, std::vector<unsigned char>> files; // extra sounds
 
-  Game() {
+  explicit Game(SpeakerLayout layout = SpeakerLayout::Stereo) {
     audio.SetResourceProvider(
         [this](const std::string &path) -> Result<std::unique_ptr<ResourceReader>> {
           if (path == "missing.wav")
@@ -93,7 +93,7 @@ struct Game {
                                                                  : 5.0f)));
           return reader;
         });
-    if (!audio.InitHeadless(kRate, 512))
+    if (!audio.InitHeadless(kRate, 512, layout))
       SKIP("SoLoud was built without the null driver");
     listener = audio.CreateListener();
   }
@@ -118,23 +118,24 @@ struct Game {
     for (float t = 0; t < seconds - 0.001f; t += 0.01f)
       audio.Update(0.01f);
   }
-  // Interleaved stereo.
+  int Channels() { return static_cast<int>(Engine().getBackendChannels()); }
+  // Interleaved.
   std::vector<float> Render(int frames) {
     std::vector<float> out;
     for (int at = 0; at < frames; at += 512) {
-      std::vector<float> block(512 * 2);
+      std::vector<float> block(512 * Channels());
       Engine().mix(block.data(), 512);
       out.insert(out.end(), block.begin(), block.end());
     }
     return out;
   }
-  // Peak of one output channel, or of both.
+  // Peak of one output channel, or of all.
   float Peak(int channel = -1) {
     Render(512); // let volume ramps settle
     const auto out = Render(512);
     float peak = 0;
     for (std::size_t i = 0; i < out.size(); ++i)
-      if (channel < 0 || static_cast<int>(i % 2) == channel)
+      if (channel < 0 || static_cast<int>(i % Channels()) == channel)
         peak = std::max(peak, std::abs(out[i]));
     return peak;
   }

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 
 namespace Orpheus {
 
@@ -63,170 +64,124 @@ struct SpeakerGains {
 };
 
 /**
- * @brief VBAP-based surround panner for 5.1/7.1 layouts.
+ * @brief What the user chose for the speakers of one voice.
+ */
+struct VoiceSpeakers {
+  bool custom = false;     ///< Use `gains` instead of the voice's position
+  SpeakerGains gains;      ///< Gains for the current layout
+  float lfe = -1.0f;       ///< LFE level, or negative if not set
+  float centerBias = 0.0f; ///< See SurroundPanner::ApplyCenterBias()
+};
+
+/**
+ * @brief VBAP-based surround panner.
  *
- * Calculates per-speaker gains based on 3D position using
- * Vector-Based Amplitude Panning for accurate localization.
+ * Plays a sound through the two speakers next to its direction (Vector-Based
+ * Amplitude Panning) at constant power.
  */
 class SurroundPanner {
 public:
   /**
-   * @brief Calculate speaker gains for a 3D position.
+   * @brief Calculate speaker gains for a direction relative to the listener.
+   *
+   * The closer (x, y) is to the center, the more the sound spreads over all
+   * speakers, so nothing jumps when it passes through or above the listener.
    * @param x Left(-1) to Right(+1)
    * @param y Front(-1) to Back(+1)
-   * @param z Up(+1) to Down(-1) (affects center/LFE blend)
+   * @param z Height; unused because no layout has height speakers
    * @param layout Target speaker layout
    * @return Speaker gains for all channels
    */
-  static SpeakerGains CalculateGains(float x, float y, float z,
+  static SpeakerGains CalculateGains(float x, float y, float /*z*/,
                                      SpeakerLayout layout) {
-    SpeakerGains gains;
-
-    // Clamp inputs
     x = std::clamp(x, -1.0f, 1.0f);
     y = std::clamp(y, -1.0f, 1.0f);
-    z = std::clamp(z, -1.0f, 1.0f);
 
+    // Speakers by angle, clockwise from the front, in degrees
     switch (layout) {
-    case SpeakerLayout::Mono:
+    case SpeakerLayout::Mono: {
+      SpeakerGains gains;
       gains.gains[0] = 1.0f;
-      break;
-
-    case SpeakerLayout::Stereo:
-      CalculateStereo(x, gains);
-      break;
-
-    case SpeakerLayout::Quad:
-      CalculateQuad(x, y, gains);
-      break;
-
-    case SpeakerLayout::Surround51:
-      Calculate51(x, y, z, gains);
-      break;
-
-    case SpeakerLayout::Surround71:
-      Calculate71(x, y, z, gains);
-      break;
+      return gains;
     }
-
-    // Normalize to preserve loudness
-    NormalizeGains(gains, static_cast<int>(layout));
-
-    return gains;
+    case SpeakerLayout::Stereo: {
+      SpeakerGains gains;
+      const float pan = (x + 1.0f) * 0.5f;
+      gains.gains[0] = std::sqrt(1.0f - pan);
+      gains.gains[1] = std::sqrt(pan);
+      return gains;
+    }
+    case SpeakerLayout::Quad:
+      return Pan<4>({{{45, 1}, {135, 3}, {225, 2}, {315, 0}}}, x, y);
+    case SpeakerLayout::Surround51:
+      return Pan<5>({{{0, 2}, {30, 1}, {110, 5}, {250, 4}, {330, 0}}}, x, y);
+    case SpeakerLayout::Surround71:
+      return Pan<7>({{{0, 2},
+                      {30, 1},
+                      {90, 5},
+                      {150, 7},
+                      {210, 6},
+                      {270, 4},
+                      {330, 0}}},
+                    x, y);
+    }
+    return {};
   }
 
   /**
-   * @brief Apply center channel bias for dialogue/UI sounds.
+   * @brief Move sound from the front left and right speakers to the center.
+   *
+   * Keeps the power the same. Only for 5.1 and 7.1 gains.
    * @param gains Existing speaker gains
    * @param centerBias 0.0 (no bias) to 1.0 (full center)
    */
   static void ApplyCenterBias(SpeakerGains &gains, float centerBias) {
     centerBias = std::clamp(centerBias, 0.0f, 1.0f);
-    if (centerBias <= 0.0f) {
-      return;
-    }
-
-    // Blend front channels toward center
-    float leftRight = (gains.gains[0] + gains.gains[1]) * 0.5f;
-    gains.gains[2] += leftRight * centerBias;
-    gains.gains[0] *= (1.0f - centerBias * 0.5f);
-    gains.gains[1] *= (1.0f - centerBias * 0.5f);
+    auto &g = gains.gains;
+    g[2] = std::sqrt(g[2] * g[2] + centerBias * (g[0] * g[0] + g[1] * g[1]));
+    g[0] *= std::sqrt(1.0f - centerBias);
+    g[1] *= std::sqrt(1.0f - centerBias);
   }
 
 private:
-  static void CalculateStereo(float x, SpeakerGains &gains) {
-    // Simple equal-power panning
-    float pan = (x + 1.0f) * 0.5f;          // 0 to 1
-    gains.gains[0] = std::sqrt(1.0f - pan); // Left
-    gains.gains[1] = std::sqrt(pan);        // Right
-  }
+  struct Speaker {
+    float angle;
+    size_t channel;
+  };
 
-  static void CalculateQuad(float x, float y, SpeakerGains &gains) {
-    float frontBack = (y + 1.0f) * 0.5f; // 0 (front) to 1 (back)
-    float leftRight = (x + 1.0f) * 0.5f; // 0 (left) to 1 (right)
-
-    float front = 1.0f - frontBack;
-    float back = frontBack;
-    float left = 1.0f - leftRight;
-    float right = leftRight;
-
-    gains.gains[0] = std::sqrt(front * left);  // Front Left
-    gains.gains[1] = std::sqrt(front * right); // Front Right
-    gains.gains[2] = std::sqrt(back * left);   // Back Left
-    gains.gains[3] = std::sqrt(back * right);  // Back Right
-  }
-
-  static void Calculate51(float x, float y, float z, SpeakerGains &gains) {
-    float frontBack = std::clamp((y + 1.0f) * 0.5f, 0.0f, 1.0f);
-    float leftRight = std::clamp((x + 1.0f) * 0.5f, 0.0f, 1.0f);
-
-    float front = 1.0f - frontBack;
-    float back = frontBack;
-    float left = 1.0f - leftRight;
-    float right = leftRight;
-
-    // Front speakers
-    gains.gains[static_cast<int>(Channel51::FrontLeft)] =
-        std::sqrt(front * left);
-    gains.gains[static_cast<int>(Channel51::FrontRight)] =
-        std::sqrt(front * right);
-
-    // Center gets contribution from front-center positions
-    float centerWeight = front * (1.0f - std::abs(x));
-    gains.gains[static_cast<int>(Channel51::Center)] =
-        std::sqrt(centerWeight) * 0.7f;
-
-    // Surround speakers
-    gains.gains[static_cast<int>(Channel51::SurroundLeft)] =
-        std::sqrt(back * left);
-    gains.gains[static_cast<int>(Channel51::SurroundRight)] =
-        std::sqrt(back * right);
-
-    // LFE is explicitly controlled, not calculated from position
-    // (LFE gain set separately via SetLFEGain)
-    gains.gains[static_cast<int>(Channel51::LFE)] = 0.0f;
-  }
-
-  static void Calculate71(float x, float y, float z, SpeakerGains &gains) {
-    // Start with 5.1 calculation
-    Calculate51(x, y, z, gains);
-
-    // Add side/back separation for 7.1
-    float frontBack = std::clamp((y + 1.0f) * 0.5f, 0.0f, 1.0f);
-    float leftRight = std::clamp((x + 1.0f) * 0.5f, 0.0f, 1.0f);
-
-    // Split rear between surround (side) and back channels
-    float sideWeight = (std::max)(0.0f, 1.0f - std::abs(y));
-    float backWeight = (std::max)(0.0f, frontBack - 0.5f) * 2.0f;
-
-    float left = 1.0f - leftRight;
-    float right = leftRight;
-
-    // Redistribute surround to side/back
-    float surroundL = gains.gains[static_cast<int>(Channel51::SurroundLeft)];
-    float surroundR = gains.gains[static_cast<int>(Channel51::SurroundRight)];
-
-    gains.gains[static_cast<int>(Channel51::SurroundLeft)] =
-        surroundL * sideWeight;
-    gains.gains[static_cast<int>(Channel51::SurroundRight)] =
-        surroundR * sideWeight;
-    gains.gains[static_cast<int>(Channel71::BackLeft)] =
-        surroundL * backWeight * left;
-    gains.gains[static_cast<int>(Channel71::BackRight)] =
-        surroundR * backWeight * right;
-  }
-
-  static void NormalizeGains(SpeakerGains &gains, int numChannels) {
-    float sum = 0.0f;
-    for (int i = 0; i < numChannels; ++i) {
-      sum += gains.gains[i] * gains.gains[i];
+  template <size_t N>
+  static SpeakerGains Pan(const std::array<Speaker, N> &speakers, float x,
+                          float y) {
+    constexpr float kDegrees = 3.14159265f / 180.0f;
+    const float focus = (std::min)(1.0f, std::sqrt(x * x + y * y));
+    SpeakerGains gains;
+    if (focus > 0.0f) {
+      float angle = std::atan2(x, -y) / kDegrees;
+      if (angle < 0.0f)
+        angle += 360.0f;
+      // The pair of neighbors that encloses the direction
+      size_t next = 0;
+      while (next < N && speakers[next].angle <= angle)
+        ++next;
+      const Speaker &from = speakers[(next + N - 1) % N];
+      const Speaker &to = speakers[next % N];
+      const float a = std::sin((to.angle - angle) * kDegrees);
+      const float b = std::sin((angle - from.angle) * kDegrees);
+      const float scale = focus / std::sqrt(a * a + b * b);
+      gains.gains[from.channel] = std::abs(a) * scale;
+      gains.gains[to.channel] = std::abs(b) * scale;
     }
-    if (sum > 0.0f) {
-      float scale = 1.0f / std::sqrt(sum);
-      for (int i = 0; i < numChannels; ++i) {
-        gains.gains[i] *= scale;
-      }
+    const float spread =
+        (1.0f - focus) / std::sqrt(static_cast<float>(N));
+    float power = 0.0f;
+    for (const Speaker &speaker : speakers) {
+      float &gain = gains.gains[speaker.channel];
+      gain += spread;
+      power += gain * gain;
     }
+    for (const Speaker &speaker : speakers)
+      gains.gains[speaker.channel] /= std::sqrt(power);
+    return gains;
   }
 };
 

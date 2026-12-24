@@ -113,6 +113,13 @@ std::optional<Error> MusicManager::GetLastError() const {
   return m_Impl->lastError;
 }
 
+std::size_t MusicManager::GetMemoryUsage() const {
+  std::size_t bytes = 0;
+  for (const auto &sound : m_Impl->activeSounds)
+    bytes += sound.playing.sound.bytes;
+  return bytes;
+}
+
 Status MusicManager::TryPlaySegment(const std::string &segment,
                                     float fadeTime) {
   const auto fail = [&](const Error &error) -> Status {
