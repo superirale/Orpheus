@@ -9,9 +9,11 @@
 
 #include <cmath>
 #include <functional>
+#include <memory>
 #include <string>
 
 #include "Types.h"
+#include "ZoneShape.h"
 
 namespace Orpheus {
 
@@ -160,6 +162,15 @@ public:
   void SetRadii(float inner, float outer);
 
   /**
+   * @brief Use a shape instead of the inner/outer radii.
+   *
+   * The shape is placed relative to the zone's current position, so moving the
+   * zone moves the shape. SetRadii() has no effect on a zone with a shape.
+   * @param shape The shape, or nullptr to go back to the radii.
+   */
+  void SetShape(std::shared_ptr<const ZoneShape> shape);
+
+  /**
    * @brief Compute volume based on listener position without applying.
    * @param listenerPos Current listener position.
    * @return Computed volume (0.0 - 1.0).
@@ -184,13 +195,14 @@ public:
 
 private:
   float Distance(const Vector3 &a, const Vector3 &b) const;
-  float ComputeVolume(float dist);
   float ComputeVolumeFromDist(float dist) const;
 
   std::string m_EventName;
   Vector3 m_Position;
   float m_InnerRadius;
   float m_OuterRadius;
+  std::shared_ptr<const ZoneShape> m_Shape;
+  Vector3 m_ShapeOrigin{0, 0, 0}; ///< Zone position the shape was made for
   PlayEventCallback m_PlayEvent;
   SetVolumeCallback m_SetVolume;
   StopCallback m_Stop;

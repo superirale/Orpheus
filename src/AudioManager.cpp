@@ -11,12 +11,19 @@
 #include "../include/ReverbZone.h"
 #include "../include/Snapshot.h"
 #include "../include/VoicePool.h"
+#include "BusFilters_Internal.h"
 #include "HDRFilter_Internal.h"
+#include "ResourceIO.h"
 
 #include <algorithm>
+#include <cmath>
 #include <mutex>
 #include <random>
 #include <unordered_map>
+#include <unordered_set>
+
+#include <soloud_biquadresonantfilter.h>
+#include <soloud_wav.h>
 
 #ifdef __EMSCRIPTEN__
 // Forward-declare the AudioWorklet backend at global scope so it gets the
@@ -45,6 +52,10 @@ public:
   ResourceProvider provider;
   AudioEvent event;
   VoicePool voicePool;
+  std::unordered_map<std::string, double> soundLengths; // seconds, by path
+  // Positional sounds on their way to the reverbs
+  std::shared_ptr<Detail::ReverbSend> reverbSend =
+      std::make_shared<Detail::ReverbSend>();
   std::unordered_map<std::string, std::shared_ptr<Bus>> buses;
   std::vector<std::shared_ptr<AudioZone>> zones;
   std::unordered_map<ListenerID, Listener> listeners;
@@ -61,6 +72,8 @@ public:
 
   std::unordered_map<std::string, std::shared_ptr<ReverbBus>> reverbBuses;
   std::vector<std::shared_ptr<ReverbZone>> reverbZones;
+  // Reverb buses that have had a zone, which then controls their level
+  std::unordered_set<std::string> zonedReverbs;
 
   OcclusionProcessor occlusionProcessor;
 
@@ -112,8 +125,19 @@ public:
         },
         [this](AudioHandle h, float gain) { SetHandleGain(h, gain); });
     hdrFilter = std::make_unique<HDRFilter>(&hdrMixer);
-    for (const char *name : {"Master", "SFX", "Music"})
-      buses[name] = std::make_shared<Bus>(name);
+    ReserveEngineVoices();
+    buses["Master"] = std::make_shared<Bus>("Master");
+    buses["Master"]->Attach(engineHandle, nullptr, reverbSend);
+    buses["SFX"] = std::make_shared<Bus>("SFX");
+    buses["Music"] = std::make_shared<Bus>("Music");
+    // Includes buses and reverbs created before (re-)initialization
+    for (auto &[name, bus] : buses)
+      if (name != "Master")
+        AttachBus(*bus);
+    for (auto &[_, reverb] : reverbBuses)
+      if (!reverb->Init(engineHandle, reverbSend, buses["Master"].get()))
+        ORPHEUS_WARN("Cannot restart reverb bus: " << reverb->GetName());
+    hdrMixer.SetSampleRate(static_cast<float>(engine.getBackendSamplerate()));
     // Attach HDR filter to engine for loudness metering
     engine.setGlobalFilter(0, hdrFilter.get());
   }
@@ -127,6 +151,21 @@ public:
     InitSubsystems();
     ORPHEUS_INFO("Orpheus audio engine initialized");
     return Ok();
+  }
+
+  bool IsInitialized() const { return musicManager != nullptr; }
+
+  void AttachBus(Bus &bus) {
+    bus.Attach(GetEngineHandle(), buses["Master"], reverbSend);
+  }
+
+  // SoLoud mixes 16 voices by default, fewer than the pool allows, and drops
+  // the rest. Buses, music, zones and direct sounds need voices as well.
+  void ReserveEngineVoices() {
+    constexpr uint32_t kOthers = 48, kEngineLimit = 255;
+    engine.setMaxActiveVoiceCount(
+        (std::min)((std::min)(voicePool.GetMaxVoices(), kEngineLimit) + kOthers,
+                   kEngineLimit));
   }
 
   void Route(AudioHandle h, const std::string &busName) {
@@ -145,59 +184,223 @@ public:
   }
 
   // Silence voices that lost their real slot but still have a sound playing.
+  // The position is kept, so that they can resume where they would be by then.
   void StopVirtualizedVoices() {
     for (size_t i = 0; i < voicePool.GetVoiceCount(); ++i) {
       Voice *voice = voicePool.GetVoiceAt(i);
       if (voice->IsVirtual() && voice->handle != 0) {
+        if (engine.isValidVoiceHandle(voice->handle))
+          voice->soundPosition = engine.getStreamPosition(voice->handle);
         engine.stop(voice->handle);
         voice->handle = 0;
       }
     }
   }
 
-  // Master scales every other bus.
-  void UpdateBuses(float dt) {
-    auto &master = buses["Master"];
-    master->Update(dt);
-    for (auto &[_, bus] : buses)
-      if (bus != master)
-        bus->Update(dt, master->GetOutputGain());
+  static const std::string &SoundPath(const Voice &voice,
+                                      const EventDescriptor &ed) {
+    return voice.playlistIndex < static_cast<int>(voice.playlist.size())
+               ? voice.playlist[voice.playlistIndex]
+               : ed.path;
+  }
+
+  // Loads the sound the first time it is asked for a path.
+  Result<double> SoundLength(const Voice &voice) {
+    auto found = bank.FindEvent(voice.eventName);
+    if (!found)
+      return found.GetError();
+    const auto &path = SoundPath(voice, found.Value());
+    auto known = soundLengths.find(path);
+    if (known == soundLengths.end()) {
+      auto loaded = Detail::LoadSound(path, found.Value().stream, provider);
+      if (!loaded)
+        return loaded.GetError();
+      known = soundLengths.emplace(path, loaded.Value().length).first;
+    }
+    return known->second;
+  }
+
+  // Move a silent voice forward, as if it were still playing.
+  void AdvanceVirtualVoice(Voice &voice, float dt) {
+    auto length = SoundLength(voice);
+    if (!length) {
+      ORPHEUS_WARN(length.GetError().What());
+      voicePool.StopVoice(&voice);
+      return;
+    }
+    voice.soundPosition += static_cast<double>(dt) * voice.basePitch;
+    if (voice.soundPosition >= length.Value())
+      FinishSound(voice);
+  }
+
+  // The current sound is over: queue the next one or free the voice.
+  void FinishSound(Voice &voice) {
+    voice.handle = 0;
+    voice.soundPosition = 0.0;
+    voice.soundStarted = false;
+
+    bool playNext = voice.loopPlaylist;
+    if (!voice.playlist.empty()) {
+      if (voice.playlistMode == PlaylistMode::Random) {
+        ChooseRandomSound(voice);
+      } else if (voice.playlistMode == PlaylistMode::Single) {
+        playNext = false;
+      } else if (++voice.playlistIndex <
+                 static_cast<int>(voice.playlist.size())) {
+        playNext = true;
+      } else {
+        voice.playlistIndex = 0;
+      }
+    }
+
+    if (!playNext) {
+      voicePool.StopVoice(&voice);
+    } else if (voice.interval > 0.0f) {
+      voice.delayTimer = voice.interval;
+      voice.isWaitingForDelay = true;
+    }
+    // Without an interval the next Update() starts the sound.
+  }
+
+  static void ChooseRandomSound(Voice &voice) {
+    std::uniform_int_distribution<size_t> dist(0, voice.playlist.size() - 1);
+    voice.playlistIndex = static_cast<int>(dist(s_RandomEngine));
+  }
+
+  static void FireMarkers(Voice &voice) {
+    for (auto &marker : voice.markers) {
+      if (!marker.triggered && voice.soundPosition >= marker.time) {
+        marker.triggered = true;
+        if (marker.callback)
+          marker.callback();
+      }
+    }
   }
 
   // The last active listener wins, matching Update().
-  Vector3 GetListenerPosition() const {
-    Vector3 pos{0, 0, 0};
+  Listener GetListener() const {
+    Listener listener;
     for (const auto &[_, l] : listeners)
       if (l.active)
-        pos = {l.posX, l.posY, l.posZ};
-    return pos;
+        listener = l;
+    return listener;
   }
 
-  // Single place where a voice's gain and pitch are combined and applied.
-  void ApplyVoiceMix(const Voice &voice, const Vector3 &listenerPos) {
-    SetHandleGain(voice.handle,
-                  voice.GetDistanceGain(listenerPos) * voice.occlusionVolume);
+  // -1 (left) to 1 (right) from where the listener is facing.
+  static float ComputePan(const Voice &voice, const Listener &l) {
+    if (!voice.spatial)
+      return 0.0f;
+    const AcousticVector toVoice{voice.position.x - l.posX,
+                                 voice.position.y - l.posY,
+                                 voice.position.z - l.posZ};
+    const AcousticVector right =
+        AcousticVector{l.forwardY * l.upZ - l.forwardZ * l.upY,
+                       l.forwardZ * l.upX - l.forwardX * l.upZ,
+                       l.forwardX * l.upY - l.forwardY * l.upX}
+            .Normalized();
+    // Within one unit, blend to the center: a sound that passes through the
+    // listener should not jump from one ear to the other.
+    return std::clamp(toVoice.Dot(right) / (std::max)(1.0f, toVoice.Length()),
+                      -1.0f, 1.0f);
+  }
+
+  // Volume and tone of a voice from the paths that reach the listener.
+  // Tracing happens 10 times a second per voice; the result is smoothed.
+  void UpdateRayTracing(Voice &voice, const Listener &l, float dt) {
+    constexpr float kInterval = 0.1f, kOpenFreq = 22000.0f;
+    const bool active =
+        voice.spatial && rayTracer.IsEnabled() && rayTracer.HasGeometry();
+    const bool first = voice.timeSinceRayTrace > 1e8f;
+    voice.timeSinceRayTrace += dt;
+    if (!active) {
+      voice.targetRayGain = 1.0f;
+      voice.targetRayLowPassFreq = kOpenFreq;
+    } else if (voice.timeSinceRayTrace >= kInterval) {
+      voice.timeSinceRayTrace = 0.0f;
+      const auto result = rayTracer.Trace(
+          {voice.position.x, voice.position.y, voice.position.z},
+          {l.posX, l.posY, l.posZ});
+      voice.targetRayGain = 1.0f;
+      voice.targetRayLowPassFreq = kOpenFreq;
+      if (!result.hasDirectPath) {
+        // The event's own curve handles distance, so take only the loss
+        // compared with an unobstructed path of the same length.
+        const auto effect = PropagationEffect::FromResult(result);
+        const float d = result.directDistance;
+        voice.targetRayGain =
+            (std::min)(1.0f, effect.volume * (1.0f + d * d * 0.01f));
+        voice.targetRayLowPassFreq = effect.lowPassCutoff;
+      }
+    }
+    const float blend = first ? 1.0f : 1.0f - std::exp(-dt / kInterval);
+    voice.rayGain += blend * (voice.targetRayGain - voice.rayGain);
+    voice.rayLowPassFreq +=
+        blend * (voice.targetRayLowPassFreq - voice.rayLowPassFreq);
+  }
+
+  // Single place where a voice's gain, tone, pan and pitch are applied.
+  void ApplyVoiceMix(const Voice &voice, const Listener &listener) {
+    const float gain =
+        voice.GetDistanceGain({listener.posX, listener.posY, listener.posZ}) *
+        voice.occlusionVolume * voice.rayGain;
+    // Before the gain: SoLoud skips the volume ramp only for paused voices
+    // whose volume is set, so a new sound starts at the right pan.
+    engine.setPan(voice.handle, ComputePan(voice, listener));
+    for (auto &[_, bus] : buses) {
+      if (bus->SetHandleGain(voice.handle, gain)) {
+        bus->SetHandleReverb(voice.handle, voice.spatial);
+        break;
+      }
+    }
+    if (voice.spatial)
+      engine.setFilterParameter(
+          voice.handle, 0, SoLoud::BiquadResonantFilter::FREQUENCY,
+          (std::min)(voice.currentLowPassFreq, voice.rayLowPassFreq));
     engine.setRelativePlaySpeed(voice.handle,
                                 voice.basePitch * voice.dopplerPitch);
   }
 
   // Start the voice's current sound, fully mixed before it becomes audible.
-  Status StartVoice(Voice &voice, const Vector3 &listenerPos) {
+  // A voice that was virtual picks up where the sound would be by now.
+  Status StartVoice(Voice &voice, const Listener &listener) {
     auto found = bank.FindEvent(voice.eventName);
     if (!found)
       return found.GetError();
-    const auto &ed = found.Value();
-    const bool fromPlaylist =
-        voice.playlistIndex < static_cast<int>(voice.playlist.size());
-    auto played = event.TryPlayFromEvent(
-        fromPlaylist ? voice.playlist[voice.playlistIndex] : ed.path, ed, true);
+    auto ed = found.Value();
+    if (voice.soundStarted) { // keep the volume and pitch chosen at first
+      ed.volumeMin = ed.volumeMax = voice.volume;
+      ed.pitchMin = ed.pitchMax = voice.basePitch;
+    }
+    auto played = event.TryPlayFromEvent(SoundPath(voice, ed), ed, true);
     if (!played)
       return played.GetError();
     voice.handle = played.Value();
+    voice.volume = engine.getVolume(voice.handle);
     voice.basePitch = engine.getRelativePlaySpeed(voice.handle);
-    ApplyVoiceMix(voice, listenerPos);
+    voice.soundStarted = true;
+    if (voice.soundPosition > 0.0) {
+      engine.setRelativePlaySpeed(voice.handle, 1.0f); // seek() scales by it
+      engine.seek(voice.handle, voice.soundPosition);
+    }
+    UpdateRayTracing(voice, listener, 0.0f);
+    ApplyVoiceMix(voice, listener);
     engine.setPause(voice.handle, false);
     return Ok();
+  }
+
+  ~Impl() { Shutdown(); }
+
+  void Shutdown() {
+    engine.stopAll();
+    event.StopAll();
+    if (musicManager)
+      musicManager->Stop(0);
+    // Buses and reverbs handed out to the user may outlive the engine.
+    for (auto &[_, reverb] : reverbBuses)
+      reverb->Shutdown();
+    for (auto &[_, bus] : buses)
+      bus->Detach();
+    engine.deinit();
   }
 };
 
@@ -265,16 +468,12 @@ Status AudioManager::InitHeadless(uint32_t sampleRate, uint32_t bufferSize) {
 }
 
 void AudioManager::Shutdown() {
-  if (pImpl) {
-    pImpl->engine.stopAll();
-    pImpl->event.StopAll();
-    if (pImpl->musicManager) pImpl->musicManager->Stop(0);
-    pImpl->engine.deinit();
-  }
+  if (pImpl)
+    pImpl->Shutdown();
 }
 
 void AudioManager::Update(float dt) {
-  if (!pImpl->musicManager)
+  if (!pImpl->IsInitialized())
     return; // Init() has not succeeded yet
 
   // Get first listener position for voice pool and zones
@@ -325,6 +524,8 @@ void AudioManager::Update(float dt) {
     }
   }
 
+  const Listener activeListener = pImpl->GetListener();
+
   // Update voice pool (virtualization/promotion)
   pImpl->voicePool.Update(dt, listenerPos);
 
@@ -344,143 +545,68 @@ void AudioManager::Update(float dt) {
       }
     }
 
+    // Out of earshot: free the slot, but keep track of the sound
+    if (voice->IsReal() && voice->handle != 0 && voice->spatial &&
+        voice->audibility <= 0.001f) {
+      pImpl->voicePool.MakeVirtual(voice);
+      pImpl->StopVirtualizedVoices();
+    }
+
+    if (voice->IsVirtual()) {
+      pImpl->AdvanceVirtualVoice(*voice, dt);
+      if (voice->IsVirtual())
+        Impl::FireMarkers(*voice);
+      continue;
+    }
+
     // Handle voices that need to start playing
-    if (voice->IsReal() && voice->handle == 0) {
-      auto started = pImpl->StartVoice(*voice, listenerPos);
-      if (!started)
+    if (voice->handle == 0) {
+      auto started = pImpl->StartVoice(*voice, activeListener);
+      if (!started) {
+        // Do not retry a missing/corrupt deferred resource every update.
         ORPHEUS_WARN(started.GetError().What());
-    }
-    // Do not retry a missing/corrupt deferred resource every update.
-    if (voice->IsReal() && voice->handle == 0) pImpl->voicePool.StopVoice(voice);
-    // Handle voices that became virtual
-    if (voice->IsVirtual() && voice->handle != 0) {
-      pImpl->engine.stop(voice->handle);
-      voice->handle = 0;
-    }
-    // Handle finished voices (Real, handle was valid, now invalid)
-    else if (voice->IsReal() && voice->handle != 0 &&
-             !pImpl->engine.isValidVoiceHandle(voice->handle)) {
-
-      // Voice finished playing. Check playlist logic.
-      bool shouldPlayNext = false;
-
-      if (!voice->playlist.empty()) {
-        if (voice->playlistMode == PlaylistMode::Sequential ||
-            voice->playlistMode == PlaylistMode::Shuffle) {
-
-          voice->playlistIndex++;
-          if (voice->playlistIndex >=
-              static_cast<int>(voice->playlist.size())) {
-            // Loop or Stop
-            if (voice->loopPlaylist) {
-              voice->playlistIndex = 0;
-              shouldPlayNext = true;
-            }
-          } else {
-            shouldPlayNext = true;
-          }
-        } else if (voice->playlistMode == PlaylistMode::Random) {
-          // Random mode usually plays once.
-          // But if loopPlaylist is true, we play another random sound.
-          if (voice->loopPlaylist) {
-            std::uniform_int_distribution<size_t> dist(
-                0, voice->playlist.size() - 1);
-            voice->playlistIndex = dist(s_RandomEngine);
-            shouldPlayNext = true;
-          }
-        }
-      } else {
-        // Single Event
-        // Assuming SoundBank handles basic looping via SoLoud?
-        // If not, and we want to "loop" a single event via this system:
-        if (voice->loopPlaylist) {
-          shouldPlayNext = true;
-        }
+        pImpl->voicePool.StopVoice(voice);
+        continue;
       }
+    } else if (!pImpl->engine.isValidVoiceHandle(voice->handle)) {
+      pImpl->FinishSound(*voice);
+      continue;
+    }
 
-      if (shouldPlayNext) {
-        voice->handle = 0; // Reset handle
-        if (voice->interval > 0.0f) {
-          voice->delayTimer = voice->interval;
-          voice->isWaitingForDelay = true;
-        }
-        // If no interval, it will be picked up in next frame (or we could loop
-        // goto, but simpler to wait frame) Actually, if we don't set
-        // isWaitingForDelay, we fall through? No, because we are in an `else
-        // if`. Next frame `voice->handle == 0` will trigger play.
-      } else {
-        // Really finished.
-        voice->handle = 0;
-        voice->state = VoiceState::Stopped; // Mark as free/stopped
+    if (voice->spatial) {
+      pImpl->occlusionProcessor.Update(*voice, listenerPos, dt);
+      pImpl->UpdateRayTracing(*voice, activeListener, dt);
+    }
+
+    // Calculate Doppler effect
+    voice->dopplerPitch = 1.0f;
+    if (pImpl->dopplerEnabled && voice->spatial) {
+      // Calculate direction from listener to source
+      float dx = voice->position.x - listenerPos.x;
+      float dy = voice->position.y - listenerPos.y;
+      float dz = voice->position.z - listenerPos.z;
+      float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+      if (dist > 0.001f) {
+        // Relative velocity along it (positive = receding)
+        float relativeVel =
+            ((voice->velocity.x - activeListener.velX) * dx +
+             (voice->velocity.y - activeListener.velY) * dy +
+             (voice->velocity.z - activeListener.velZ) * dz) /
+            dist * pImpl->dopplerFactor;
+
+        // Doppler formula: pitch = speedOfSound / (speedOfSound + relVel),
+        // clamped to a reasonable range
+        float pitch = pImpl->speedOfSound /
+                      (std::max)(1.0f, pImpl->speedOfSound + relativeVel);
+        voice->dopplerPitch = std::clamp(pitch, 0.5f, 2.0f);
       }
     }
 
-    // Update occlusion for real voices
-    if (voice->IsReal() && voice->handle != 0) {
-      if (voice->spatial) {
-        pImpl->occlusionProcessor.Update(*voice, listenerPos, dt);
-        pImpl->occlusionProcessor.ApplyDSP(pImpl->GetEngineHandle(), *voice);
-      }
+    pImpl->ApplyVoiceMix(*voice, activeListener);
 
-      // Calculate and apply Doppler effect
-      voice->dopplerPitch = 1.0f;
-      if (pImpl->dopplerEnabled && voice->spatial) {
-        // Get listener velocity
-        Vector3 listenerVel{0, 0, 0};
-        for (auto &[lid, l] : pImpl->listeners) {
-          if (l.active) {
-            listenerVel = {l.velX, l.velY, l.velZ};
-            break;
-          }
-        }
-
-        // Calculate direction from listener to source
-        float dx = voice->position.x - listenerPos.x;
-        float dy = voice->position.y - listenerPos.y;
-        float dz = voice->position.z - listenerPos.z;
-        float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-
-        if (dist > 0.001f) {
-          // Normalize direction
-          float dirX = dx / dist;
-          float dirY = dy / dist;
-          float dirZ = dz / dist;
-
-          // Calculate relative velocities along the direction
-          float sourceVelTowards = voice->velocity.x * dirX +
-                                   voice->velocity.y * dirY +
-                                   voice->velocity.z * dirZ;
-          float listenerVelTowards = listenerVel.x * dirX +
-                                     listenerVel.y * dirY +
-                                     listenerVel.z * dirZ;
-
-          // Relative velocity (positive = receding, negative = approaching)
-          float relativeVel =
-              (sourceVelTowards - listenerVelTowards) * pImpl->dopplerFactor;
-
-          // Doppler formula: pitch = speedOfSound / (speedOfSound + relVel)
-          float pitch =
-              pImpl->speedOfSound / (pImpl->speedOfSound + relativeVel);
-
-          // Clamp to reasonable range
-          pitch = std::max(0.5f, std::min(2.0f, pitch));
-          voice->dopplerPitch = pitch;
-        }
-      }
-
-      pImpl->ApplyVoiceMix(*voice, listenerPos);
-
-      // Process markers
-      double streamTime = pImpl->engine.getStreamTime(voice->handle);
-      for (auto &marker : voice->markers) {
-        if (!marker.triggered && streamTime >= marker.time) {
-          marker.triggered = true;
-          if (marker.callback) {
-            marker.callback();
-          }
-        }
-      }
-    }
+    voice->soundPosition = pImpl->engine.getStreamPosition(voice->handle);
+    Impl::FireMarkers(*voice);
   }
 
   // Update mix zones and apply highest priority active snapshot
@@ -500,7 +626,8 @@ void AudioManager::Update(float dt) {
   pImpl->event.Update();
 
   // Last, so this frame's zone, snapshot, duck and voice changes all apply.
-  pImpl->UpdateBuses(dt);
+  for (auto &[_, bus] : pImpl->buses)
+    bus->Update(dt);
 
   pImpl->engine.update3dAudio();
 }
@@ -540,13 +667,12 @@ Result<VoiceID> AudioManager::PlayVoice(const std::string &name,
   voice->playlist = ed.sounds;
   voice->playlistMode = ed.playlistMode;
 
-  if (!ed.sounds.empty()) {
-    // If playlist mode, ensure we have the list
-    // Shuffle if needed
-    if (ed.playlistMode == PlaylistMode::Shuffle) {
+  if (!voice->playlist.empty()) {
+    if (voice->playlistMode == PlaylistMode::Shuffle)
       std::shuffle(voice->playlist.begin(), voice->playlist.end(),
                    s_RandomEngine);
-    }
+    else if (voice->playlistMode == PlaylistMode::Random)
+      Impl::ChooseRandomSound(*voice);
   }
 
   // Handle Initial Delay
@@ -555,22 +681,12 @@ Result<VoiceID> AudioManager::PlayVoice(const std::string &name,
     voice->delayTimer = ed.startDelay;
     // Do NOT play yet. The Update loop will handle it.
   } else {
-    // Immediate playback
-    // Decide which sound to play
-    if (!voice->playlist.empty()) {
-      if (voice->playlistMode == PlaylistMode::Random) {
-        std::uniform_int_distribution<size_t> dist(0,
-                                                   voice->playlist.size() - 1);
-        voice->playlistIndex = dist(s_RandomEngine);
-      } else {
-        // Sequential / Shuffle (already shuffled)
-        voice->playlistIndex = 0;
-      }
-    }
-
+    // Immediate playback. Decides who may steal a slot, so it must be current.
+    const Listener listener = pImpl->GetListener();
+    voice->UpdateAudibility({listener.posX, listener.posY, listener.posZ});
     if (pImpl->voicePool.MakeReal(voice)) {
       pImpl->StopVirtualizedVoices(); // MakeReal may have stolen a slot
-      auto started = pImpl->StartVoice(*voice, pImpl->GetListenerPosition());
+      auto started = pImpl->StartVoice(*voice, listener);
       if (!started) {
         pImpl->voicePool.StopVoice(voice);
         return started.GetError();
@@ -587,6 +703,7 @@ Result<AudioHandle> AudioManager::PlayEventDirect(const std::string &name) {
 
 void AudioManager::SetResourceProvider(ResourceProvider provider) {
   pImpl->provider = std::move(provider);
+  pImpl->soundLengths.clear();
   pImpl->bank.SetResourceProvider(pImpl->provider);
   pImpl->event.SetResourceProvider(pImpl->provider);
   if (pImpl->musicManager) pImpl->musicManager->SetResourceProvider(pImpl->provider);
@@ -653,53 +770,33 @@ void AudioManager::AddAudioZone(const std::string &eventName,
 
 void AudioManager::AddBoxZone(const std::string &eventName, const Vector3 &min,
                               const Vector3 &max, float fadeDistance) {
-  // Create a sphere zone at the center with appropriate radii
-  // The center is the midpoint of the box
-  Vector3 center = {(min.x + max.x) / 2.0f, (min.y + max.y) / 2.0f,
-                    (min.z + max.z) / 2.0f};
-
-  // Calculate half-diagonal as the outer radius
-  float dx = (max.x - min.x) / 2.0f;
-  float dy = (max.y - min.y) / 2.0f;
-  float dz = (max.z - min.z) / 2.0f;
-  float innerRadius = std::sqrt(dx * dx + dy * dy + dz * dz);
-  float outerRadius = innerRadius + fadeDistance;
-
-  // For now, use sphere approximation
-  // TODO: Implement proper box zone with BoxShape
-  AddAudioZone(eventName, center, innerRadius, outerRadius);
+  const Vector3 lo{(std::min)(min.x, max.x), (std::min)(min.y, max.y),
+                   (std::min)(min.z, max.z)};
+  const Vector3 hi{(std::max)(min.x, max.x), (std::max)(min.y, max.y),
+                   (std::max)(min.z, max.z)};
+  const Vector3 center{(lo.x + hi.x) / 2.0f, (lo.y + hi.y) / 2.0f,
+                       (lo.z + hi.z) / 2.0f};
+  AddAudioZone(eventName, center, 0.0f, 0.0f);
+  pImpl->zones.back()->SetShape(
+      std::make_shared<BoxShape>(lo, hi, fadeDistance));
 }
 
 void AudioManager::AddPolygonZone(const std::string &eventName,
                                   const std::vector<Vector2> &points,
                                   float minY, float maxY, float fadeDistance) {
-  // Calculate centroid of polygon
-  float cx = 0.0f, cz = 0.0f;
+  if (points.size() < 3) {
+    ORPHEUS_WARN("Polygon zone needs at least 3 points: " << eventName);
+    return;
+  }
+  // The centroid is the zone's position; Vector2.y is the world z-axis.
+  Vector3 center{0.0f, (minY + maxY) / 2.0f, 0.0f};
   for (const auto &p : points) {
-    cx += p.x;
-    cz += p.y; // Note: Vector2.y is used for z-axis in 2D polygon
+    center.x += p.x / static_cast<float>(points.size());
+    center.z += p.y / static_cast<float>(points.size());
   }
-  if (!points.empty()) {
-    cx /= static_cast<float>(points.size());
-    cz /= static_cast<float>(points.size());
-  }
-
-  // Calculate maximum distance from centroid to any vertex
-  float maxDist = 0.0f;
-  for (const auto &p : points) {
-    float dx = p.x - cx;
-    float dz = p.y - cz;
-    float dist = std::sqrt(dx * dx + dz * dz);
-    maxDist = (std::max)(maxDist, dist);
-  }
-
-  Vector3 center = {cx, (minY + maxY) / 2.0f, cz};
-  float innerRadius = maxDist;
-  float outerRadius = maxDist + fadeDistance;
-
-  // For now, use sphere approximation
-  // TODO: Implement proper polygon zone with PolygonShape
-  AddAudioZone(eventName, center, innerRadius, outerRadius);
+  AddAudioZone(eventName, center, 0.0f, 0.0f);
+  pImpl->zones.back()->SetShape(std::make_shared<PolygonShape>(
+      points, (std::min)(minY, maxY), (std::max)(minY, maxY), fadeDistance));
 }
 
 ListenerID AudioManager::CreateListener() {
@@ -751,8 +848,11 @@ void AudioManager::SetListenerOrientation(ListenerID id, const Vector3 &forward,
 
 void AudioManager::CreateBus(const std::string &name) {
   // Keep an existing bus: replacing it would orphan the sounds routed to it.
-  if (!pImpl->buses.count(name))
-    pImpl->buses[name] = std::make_shared<Bus>(name);
+  if (pImpl->buses.count(name))
+    return;
+  auto bus = pImpl->buses[name] = std::make_shared<Bus>(name);
+  if (pImpl->IsInitialized())
+    pImpl->AttachBus(*bus);
 }
 
 Result<std::shared_ptr<Bus>> AudioManager::GetBus(const std::string &name) {
@@ -782,6 +882,15 @@ Status AudioManager::ApplySnapshot(const std::string &name, float fadeSeconds) {
     if (pImpl->buses.count(busName))
       pImpl->buses[busName]->SetTargetVolume(state.volume, fadeSeconds);
   }
+  for (const auto &[reverbName, state] : it->second.GetReverbStates()) {
+    auto reverb = pImpl->reverbBuses.find(reverbName);
+    if (reverb == pImpl->reverbBuses.end())
+      continue;
+    reverb->second->SetWet(state.wet, fadeSeconds);
+    reverb->second->SetRoomSize(state.roomSize, fadeSeconds);
+    reverb->second->SetDamp(state.damp, fadeSeconds);
+    reverb->second->SetWidth(state.width, fadeSeconds);
+  }
   return Ok();
 }
 
@@ -805,6 +914,8 @@ void AudioManager::ResetEventVolume(const std::string &eventName,
 
 void AudioManager::SetMaxVoices(uint32_t maxReal) {
   pImpl->voicePool.SetMaxVoices(maxReal);
+  if (pImpl->IsInitialized())
+    pImpl->ReserveEngineVoices();
 }
 
 uint32_t AudioManager::GetMaxVoices() const {
@@ -872,7 +983,9 @@ Status AudioManager::CreateReverbBus(const std::string &name, float roomSize,
   auto reverbBus = std::make_shared<ReverbBus>(name);
   reverbBus->SetParams(wet, roomSize, damp, width);
 
-  if (!reverbBus->Init(pImpl->GetEngineHandle())) {
+  if (!pImpl->IsInitialized() ||
+      !reverbBus->Init(pImpl->GetEngineHandle(), pImpl->reverbSend,
+                       pImpl->buses["Master"].get())) {
     return Error(ErrorCode::ReverbBusInitFailed,
                  "Failed to initialize reverb bus: " + name);
   }
@@ -891,7 +1004,9 @@ Status AudioManager::CreateReverbBus(const std::string &name,
   auto reverbBus = std::make_shared<ReverbBus>(name);
   reverbBus->ApplyPreset(preset);
 
-  if (!reverbBus->Init(pImpl->GetEngineHandle())) {
+  if (!pImpl->IsInitialized() ||
+      !reverbBus->Init(pImpl->GetEngineHandle(), pImpl->reverbSend,
+                       pImpl->buses["Master"].get())) {
     return Error(ErrorCode::ReverbBusInitFailed,
                  "Failed to initialize reverb bus: " + name);
   }
@@ -924,6 +1039,7 @@ void AudioManager::AddReverbZone(const std::string &name,
                                  const std::string &reverbBusName,
                                  const Vector3 &pos, float inner, float outer,
                                  uint8_t priority) {
+  pImpl->zonedReverbs.insert(reverbBusName);
   pImpl->reverbZones.emplace_back(std::make_shared<ReverbZone>(
       name, reverbBusName, pos, inner, outer, priority));
 }
@@ -1086,15 +1202,10 @@ void AudioManager::UpdateReverbZones(const Vector3 &listenerPos) {
     }
   }
 
-  // Apply accumulated influence to reverb buses
+  // Buses without a zone stay at the level the user gave them
   for (auto &[busName, bus] : pImpl->reverbBuses) {
-    float influence = 0.0f;
-    if (busInfluence.count(busName) > 0) {
-      influence = busInfluence[busName];
-    }
-    // Smooth fade the wet level based on zone influence
-    float targetWet = influence * 0.8f; // Max 80% wet when fully in zone
-    bus->SetWet(targetWet, 0.1f);       // Small fade time for smoothness
+    if (pImpl->zonedReverbs.count(busName))
+      bus->SetZoneInfluence(busInfluence[busName]);
   }
 }
 
@@ -1331,11 +1442,29 @@ void AudioManager::SetBusLimiter(const std::string &busName,
 
 bool AudioManager::CreateConvolutionReverb(const std::string &name,
                                            const std::string &irPath) {
-  auto reverb = std::make_unique<ConvolutionReverb>(44100.0f);
-  if (!reverb->LoadImpulseResponse(irPath)) {
+  if (!pImpl->IsInitialized())
+    return false; // the sample rate is not known yet
+  auto loaded = Detail::LoadSound(irPath, false, pImpl->provider);
+  if (!loaded) {
+    ORPHEUS_WARN(loaded.GetError().What());
     return false;
   }
-  pImpl->convolutionReverbs[name] = std::move(reverb);
+  const auto &wav = static_cast<SoLoud::Wav &>(*loaded.Value().source);
+  auto reverb = std::make_unique<ConvolutionReverb>(
+      static_cast<float>(pImpl->engine.getBackendSamplerate()));
+  if (!reverb->SetImpulseResponse(wav.mData, wav.mSampleCount, wav.mChannels,
+                                  wav.mBaseSamplerate))
+    return false;
+
+  // The audio thread uses the reverbs, so swap them while it is locked out.
+  auto &slot = pImpl->convolutionReverbs[name];
+  auto &playing = pImpl->reverbSend->convolutions;
+  pImpl->engine.lockAudioMutex_internal();
+  playing.erase(std::remove(playing.begin(), playing.end(), slot.get()),
+                playing.end());
+  playing.push_back(reverb.get());
+  pImpl->engine.unlockAudioMutex_internal();
+  slot = std::move(reverb);
   return true;
 }
 

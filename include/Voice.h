@@ -92,8 +92,11 @@ struct Voice {
 
   /// @name Time Tracking
   /// @{
-  float playbackTime = 0.0f; ///< Seconds since start (for resuming virtual)
+  float playbackTime = 0.0f; ///< Seconds since start
   float startTime = 0.0f;    ///< When started (for Oldest stealing)
+  double soundPosition = 0.0; ///< Position in the current sound in seconds;
+                              ///< keeps advancing while virtual
+  bool soundStarted = false;  ///< Current sound has its random volume/pitch
   /// @}
 
   /// @name Reverb
@@ -114,6 +117,16 @@ struct Voice {
   float targetLowPassFreq = 22000.0f;  ///< Target filter cutoff Hz
   float currentLowPassFreq = 22000.0f; ///< Current (smoothed) cutoff Hz
   float occlusionVolume = 1.0f;        ///< Volume modifier from occlusion
+  float timeSinceOcclusionQuery = 1e9f; ///< Seconds; starts overdue
+  /// @}
+
+  /// @name Ray-traced Acoustics
+  /// @{
+  float timeSinceRayTrace = 1e9f;      ///< Seconds; starts overdue
+  float targetRayGain = 1.0f;          ///< Latest traced gain
+  float rayGain = 1.0f;                ///< Current (smoothed) gain
+  float targetRayLowPassFreq = 22000.0f; ///< Latest traced cutoff Hz
+  float rayLowPassFreq = 22000.0f;     ///< Current (smoothed) cutoff Hz
   /// @}
 
   /// @name Markers

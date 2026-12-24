@@ -1,140 +1,8 @@
-// End-to-end mixing tests: they render real audio through AudioManager without
-// an audio device and compare output levels against a full-volume reference.
-#include "include/AudioManager.h"
-#include "include/Bus.h"
-#include "include/MusicManager.h"
-#include <algorithm>
-#include <catch2/catch_approx.hpp>
-#include <catch2/catch_test_macros.hpp>
-#include <cmath>
-#include <cstring>
-#include <soloud.h>
-#include <vector>
+// End-to-end mixing tests: they compare output levels against a full-volume
+// reference.
+#include "mixing_harness.h"
 
-using namespace Orpheus;
-using Catch::Approx;
-
-namespace {
-constexpr int kRate = 44100;
-
-std::vector<unsigned char> SquareWave(float seconds) {
-  const int samples = static_cast<int>(kRate * seconds);
-  std::vector<unsigned char> data(44 + samples * 2);
-  const auto word = [&](int at, unsigned int value, int count) {
-    for (int i = 0; i < count; ++i)
-      data[at + i] = static_cast<unsigned char>(value >> (8 * i));
-  };
-  std::memcpy(data.data(), "RIFF", 4);
-  word(4, static_cast<unsigned int>(data.size() - 8), 4);
-  std::memcpy(data.data() + 8, "WAVEfmt ", 8);
-  word(16, 16, 4);
-  word(20, 1, 2);
-  word(22, 1, 2);
-  word(24, kRate, 4);
-  word(28, kRate * 2, 4);
-  word(32, 2, 2);
-  word(34, 16, 2);
-  std::memcpy(data.data() + 36, "data", 4);
-  word(40, samples * 2, 4);
-  for (int i = 0; i < samples; ++i)
-    word(44 + i * 2, i % 400 < 200 ? 4000u : 61536u, 2);
-  return data;
-}
-
-class Reader : public ResourceReader {
-public:
-  explicit Reader(std::vector<unsigned char> bytes) : m_Bytes(std::move(bytes)) {}
-  std::size_t Read(unsigned char *out, std::size_t n) noexcept override {
-    n = std::min(n, m_Bytes.size() - m_At);
-    std::memcpy(out, m_Bytes.data() + m_At, n);
-    m_At += n;
-    return n;
-  }
-  bool Seek(std::uint64_t at) noexcept override {
-    if (at > m_Bytes.size())
-      return false;
-    m_At = static_cast<std::size_t>(at);
-    return true;
-  }
-  std::uint64_t Position() const noexcept override { return m_At; }
-  std::uint64_t Size() const noexcept override { return m_Bytes.size(); }
-
-private:
-  std::vector<unsigned char> m_Bytes;
-  std::size_t m_At = 0;
-};
-
-struct Game {
-  AudioManager audio;
-  ListenerID listener = 0;
-
-  Game() {
-    audio.SetResourceProvider(
-        [](const std::string &path) -> Result<std::unique_ptr<ResourceReader>> {
-          std::unique_ptr<ResourceReader> reader = std::make_unique<Reader>(
-              SquareWave(path == "short.wav" ? 0.05f : 5.0f));
-          return reader;
-        });
-    if (!audio.InitHeadless(kRate, 512))
-      SKIP("SoLoud was built without the null driver");
-    listener = audio.CreateListener();
-  }
-
-  SoLoud::Soloud &Engine() {
-    return *static_cast<SoLoud::Soloud *>(audio.GetNativeEngine().ptr);
-  }
-  void Add(const std::string &name, const std::string &bus, float volume = 1,
-           float pitch = 1, const std::string &path = "long.wav") {
-    EventDescriptor ed;
-    ed.name = name;
-    ed.path = path;
-    ed.bus = bus;
-    ed.volumeMin = ed.volumeMax = volume;
-    ed.pitchMin = ed.pitchMax = pitch;
-    audio.RegisterEvent(ed);
-  }
-  std::shared_ptr<Bus> GetBus(const std::string &name) {
-    return audio.GetBus(name).Value();
-  }
-  void Step(float seconds) {
-    for (float t = 0; t < seconds - 0.001f; t += 0.01f)
-      audio.Update(0.01f);
-  }
-  float Peak() {
-    std::vector<float> out(512 * 2);
-    Engine().mix(out.data(), 512); // let SoLoud's volume ramp settle
-    Engine().mix(out.data(), 512);
-    float peak = 0;
-    for (float s : out)
-      peak = std::max(peak, std::abs(s));
-    return peak;
-  }
-  // Pitch of the only playing sound.
-  float Pitch() {
-    for (unsigned int index = 0; index < 64; ++index) {
-      const SoLoud::handle h = (index << 12) | 1;
-      if (Engine().isValidVoiceHandle(h))
-        return Engine().getRelativePlaySpeed(h);
-    }
-    FAIL("no playing sound");
-    return 0;
-  }
-};
-
-// Output level of one full-volume sound.
-float Reference() {
-  static const float level = [] {
-    Game g;
-    g.Add("ref", "SFX");
-    REQUIRE(g.audio.PlayEvent("ref"));
-    g.Step(0.01f);
-    return g.Peak();
-  }();
-  REQUIRE(level > 0.01f);
-  return level;
-}
-auto Level(float expected) { return Approx(expected).margin(0.02); }
-} // namespace
+using namespace MixTest;
 
 TEST_CASE("Event volume, its bus and Master multiply", "[mixing]") {
   const float ref = Reference();
@@ -213,7 +81,7 @@ TEST_CASE("Positional events fade with distance; 2D events do not",
   Game g;
   g.Add("sfx", "SFX");
   SECTION("positional") {
-    auto id = g.audio.PlayEvent("sfx", {50.5f, 0, 0}); // midway from 1 to 100
+    auto id = g.audio.PlayEvent("sfx", {0, 0, -50.5f}); // midway from 1 to 100
     REQUIRE(id);
     CHECK(g.Peak() / ref == Level(0.5f));
     g.Step(0.01f);
@@ -291,7 +159,7 @@ TEST_CASE("Music follows the Music bus through fades", "[mixing]") {
   SECTION("crossfade") {
     REQUIRE(music.TryPlaySegment("b", 0.2f));
     g.Step(0.3f);
-    CHECK(g.Engine().getVoiceCount() == 1);
+    CHECK(g.Sounds().size() == 1);
     CHECK(g.Peak() / ref == Level(0.5f));
   }
   SECTION("fade out") {
@@ -354,11 +222,11 @@ TEST_CASE("A stolen voice stops sounding", "[mixing]") {
   REQUIRE(g.audio.PlayEvent("far", {50, 0, 0}));
   g.Step(0.01f);
   REQUIRE(g.audio.PlayEvent("near", {0, 0, 0}));
-  CHECK(g.Engine().getVoiceCount() == 1);
+  CHECK(g.Sounds().size() == 1);
   CHECK_FALSE(g.GetBus("SFX")->HasActiveHandles());
   CHECK(g.GetBus("Music")->HasActiveHandles());
   g.Step(0.05f);
-  CHECK(g.Engine().getVoiceCount() == 1);
+  CHECK(g.Sounds().size() == 1);
   CHECK(g.audio.GetRealVoiceCount() == 1);
   CHECK(g.audio.GetVirtualVoiceCount() == 1);
 }

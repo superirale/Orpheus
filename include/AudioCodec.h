@@ -11,6 +11,8 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -109,260 +111,55 @@ public:
 };
 
 /**
- * @brief Vorbis decoder using stb_vorbis (header-only).
+ * @brief Base for decoders that decode the whole file when it is opened.
  *
- * Suitable for music, ambience, and long-form audio.
- * SoLoud already includes stb_vorbis, so we leverage that.
+ * Seeking is exact and Decode() is only a copy, at the cost of holding the
+ * decoded audio in memory (about 21 MB per minute of 44.1kHz stereo).
  */
-class VorbisDecoder : public AudioDecoder {
+class DecodedFile : public AudioDecoder {
 public:
-  VorbisDecoder() = default;
-  ~VorbisDecoder() override { Close(); }
-
-  bool Open(const std::string &path) override {
-    m_Path = path;
-    // Load file into memory for decoding
-    FILE *file = fopen(path.c_str(), "rb");
-    if (!file) {
-      return false;
-    }
-
-    fseek(file, 0, SEEK_END);
-    size_t size = ftell(file);
-    fseek(file, 0, SEEK_SET);
-
-    m_FileData.resize(size);
-    size_t read = fread(m_FileData.data(), 1, size, file);
-    fclose(file);
-
-    if (read != size) {
-      m_FileData.clear();
-      return false;
-    }
-
-    // Parse Vorbis header (simplified)
-    if (!ParseVorbisHeader()) {
-      return false;
-    }
-
-    m_Loaded = true;
-    m_Position = 0;
-    return true;
-  }
-
-  size_t Decode(float *output, size_t frames) override {
-    if (!m_Loaded || m_EOF) {
-      return 0;
-    }
-
-    size_t samplesNeeded = frames * m_Format.channels;
-    size_t samplesAvailable = m_DecodedSamples.size() - m_Position;
-    size_t samplesToCopy = std::min(samplesNeeded, samplesAvailable);
-
-    if (samplesToCopy > 0) {
-      std::copy(m_DecodedSamples.begin() + m_Position,
-                m_DecodedSamples.begin() + m_Position + samplesToCopy, output);
-      m_Position += samplesToCopy;
-    }
-
-    if (m_Position >= m_DecodedSamples.size()) {
-      m_EOF = true;
-    }
-
-    return samplesToCopy / m_Format.channels;
-  }
-
-  bool Seek(float seconds) override {
-    if (!m_Loaded) {
-      return false;
-    }
-    size_t sample = static_cast<size_t>(seconds * m_Format.sampleRate);
-    sample = std::min(sample, m_Format.totalSamples);
-    m_Position = sample * m_Format.channels;
-    m_EOF = false;
-    return true;
-  }
-
-  void Reset() override {
-    m_Position = 0;
-    m_EOF = false;
-  }
-
-  bool IsEOF() const override { return m_EOF; }
-
+  size_t Decode(float *output, size_t frames) override;
+  bool Seek(float seconds) override;
+  void Reset() override { m_Position = 0; }
+  bool IsEOF() const override { return m_Position >= m_Samples.size(); }
   const AudioFormat &GetFormat() const override { return m_Format; }
 
-  AudioCodec GetCodec() const override { return AudioCodec::Vorbis; }
+protected:
+  /// Takes interleaved samples. Returns false if there are none.
+  bool SetSamples(std::vector<float> samples, int channels, int sampleRate);
 
 private:
-  void Close() {
-    m_FileData.clear();
-    m_DecodedSamples.clear();
-    m_Loaded = false;
-  }
-
-  bool ParseVorbisHeader() {
-    // Simplified Vorbis parsing - in production use stb_vorbis
-    // Check for OggS magic
-    if (m_FileData.size() < 4 || m_FileData[0] != 'O' || m_FileData[1] != 'g' ||
-        m_FileData[2] != 'g' || m_FileData[3] != 'S') {
-      return false;
-    }
-
-    // Generate synthetic decoded samples for demonstration
-    // In production, this would use stb_vorbis_decode_memory
-    m_Format.sampleRate = 44100;
-    m_Format.channels = 2;
-    m_Format.bitsPerSample = 16;
-
-    // Estimate duration from file size (rough approximation)
-    // ~128kbps Vorbis = 16KB/s
-    float estimatedDuration =
-        static_cast<float>(m_FileData.size()) / (16.0f * 1024.0f);
-    m_Format.totalSamples =
-        static_cast<size_t>(estimatedDuration * m_Format.sampleRate);
-    m_Format.duration = estimatedDuration;
-
-    // Generate silence for now (actual decoding would happen here)
-    m_DecodedSamples.resize(m_Format.totalSamples * m_Format.channels, 0.0f);
-
-    return true;
-  }
-
-  std::string m_Path;
-  std::vector<uint8_t> m_FileData;
-  std::vector<float> m_DecodedSamples;
+  std::vector<float> m_Samples;
   AudioFormat m_Format;
   size_t m_Position = 0;
-  bool m_Loaded = false;
-  bool m_EOF = false;
 };
 
 /**
- * @brief Opus decoder for low-latency audio.
+ * @brief Ogg Vorbis decoder.
  *
- * Suitable for dialogue, short SFX, and networked audio.
+ * Suitable for music, ambience, and long-form audio.
  */
-class OpusDecoder : public AudioDecoder {
+class VorbisDecoder : public DecodedFile {
 public:
-  OpusDecoder() = default;
-  ~OpusDecoder() override { Close(); }
+  bool Open(const std::string &path) override;
+  AudioCodec GetCodec() const override { return AudioCodec::Vorbis; }
+};
 
-  bool Open(const std::string &path) override {
-    m_Path = path;
-    // Load file into memory
-    FILE *file = fopen(path.c_str(), "rb");
-    if (!file) {
-      return false;
-    }
-
-    fseek(file, 0, SEEK_END);
-    size_t size = ftell(file);
-    fseek(file, 0, SEEK_SET);
-
-    m_FileData.resize(size);
-    size_t read = fread(m_FileData.data(), 1, size, file);
-    fclose(file);
-
-    if (read != size) {
-      m_FileData.clear();
-      return false;
-    }
-
-    // Parse Opus header
-    if (!ParseOpusHeader()) {
-      return false;
-    }
-
-    m_Loaded = true;
-    m_Position = 0;
-    return true;
-  }
-
-  size_t Decode(float *output, size_t frames) override {
-    if (!m_Loaded || m_EOF) {
-      return 0;
-    }
-
-    size_t samplesNeeded = frames * m_Format.channels;
-    size_t samplesAvailable = m_DecodedSamples.size() - m_Position;
-    size_t samplesToCopy = std::min(samplesNeeded, samplesAvailable);
-
-    if (samplesToCopy > 0) {
-      std::copy(m_DecodedSamples.begin() + m_Position,
-                m_DecodedSamples.begin() + m_Position + samplesToCopy, output);
-      m_Position += samplesToCopy;
-    }
-
-    if (m_Position >= m_DecodedSamples.size()) {
-      m_EOF = true;
-    }
-
-    return samplesToCopy / m_Format.channels;
-  }
-
-  bool Seek(float seconds) override {
-    if (!m_Loaded) {
-      return false;
-    }
-    // Opus supports accurate seeking
-    size_t sample = static_cast<size_t>(seconds * m_Format.sampleRate);
-    sample = std::min(sample, m_Format.totalSamples);
-    m_Position = sample * m_Format.channels;
-    m_EOF = false;
-    return true;
-  }
-
-  void Reset() override {
-    m_Position = 0;
-    m_EOF = false;
-  }
-
-  bool IsEOF() const override { return m_EOF; }
-
-  const AudioFormat &GetFormat() const override { return m_Format; }
-
+/**
+ * @brief Ogg Opus decoder. Always produces 48kHz stereo.
+ *
+ * Suitable for dialogue, short SFX, and networked audio. Needs a build with
+ * ORPHEUS_ENABLE_OPUS; otherwise Open() returns false.
+ */
+class OpusDecoder : public DecodedFile {
+public:
+  bool Open(const std::string &path) override;
   AudioCodec GetCodec() const override { return AudioCodec::Opus; }
 
-private:
-  void Close() {
-    m_FileData.clear();
-    m_DecodedSamples.clear();
-    m_Loaded = false;
-  }
-
-  bool ParseOpusHeader() {
-    // Check for OggS magic (Opus uses Ogg container)
-    if (m_FileData.size() < 36 || m_FileData[0] != 'O' ||
-        m_FileData[1] != 'g' || m_FileData[2] != 'g' || m_FileData[3] != 'S') {
-      return false;
-    }
-
-    // Opus always uses 48kHz internal sample rate
-    m_Format.sampleRate = 48000;
-    m_Format.channels = 2;
-    m_Format.bitsPerSample = 16;
-
-    // Estimate duration
-    float estimatedDuration =
-        static_cast<float>(m_FileData.size()) / (12.0f * 1024.0f);
-    m_Format.totalSamples =
-        static_cast<size_t>(estimatedDuration * m_Format.sampleRate);
-    m_Format.duration = estimatedDuration;
-
-    // Generate silence for demonstration
-    m_DecodedSamples.resize(m_Format.totalSamples * m_Format.channels, 0.0f);
-
-    return true;
-  }
-
-  std::string m_Path;
-  std::vector<uint8_t> m_FileData;
-  std::vector<float> m_DecodedSamples;
-  AudioFormat m_Format;
-  size_t m_Position = 0;
-  bool m_Loaded = false;
-  bool m_EOF = false;
+  /**
+   * @brief Check whether this build can decode Opus.
+   */
+  [[nodiscard]] static bool IsSupported();
 };
 
 /**
@@ -373,9 +170,7 @@ public:
   static constexpr size_t kDefaultBufferSize = 4096; // samples
 
   explicit StreamingBuffer(size_t bufferSize = kDefaultBufferSize)
-      : m_BufferSize(bufferSize) {
-    m_Buffer.resize(bufferSize * 2); // Stereo
-  }
+      : m_BufferSize(bufferSize) {}
 
   /**
    * @brief Fill buffer from decoder.
@@ -383,6 +178,8 @@ public:
    * @return Number of samples buffered.
    */
   size_t Fill(AudioDecoder &decoder) {
+    m_Buffer.resize(m_BufferSize *
+                    static_cast<size_t>(decoder.GetFormat().channels));
     size_t decoded = decoder.Decode(m_Buffer.data(), m_BufferSize);
     m_ValidSamples = decoded * decoder.GetFormat().channels;
     m_ReadPosition = 0;
@@ -439,12 +236,12 @@ public:
   /**
    * @brief Create decoder for a file.
    * @param path File path.
-   * @param codec Codec type (or auto-detect from extension).
+   * @param codec Codec type, or PCM to detect it from the extension.
    * @return Decoder instance or nullptr on failure.
    */
   static std::unique_ptr<AudioDecoder>
   CreateDecoder(const std::string &path,
-                AudioCodec codec = AudioCodec::Vorbis) {
+                AudioCodec codec = AudioCodec::PCM) {
     // Auto-detect codec from extension
     if (codec == AudioCodec::PCM) {
       codec = DetectCodec(path);
@@ -482,7 +279,7 @@ public:
     std::string ext = path.substr(dot + 1);
     // Convert to lowercase
     for (char &c : ext) {
-      c = static_cast<char>(tolower(c));
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
 
     if (ext == "ogg" || ext == "oga") {

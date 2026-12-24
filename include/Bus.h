@@ -16,8 +16,11 @@
 
 namespace Orpheus {
 
-// Forward declaration for PIMPL
+// Forward declarations for PIMPL
 struct BusImpl;
+namespace Detail {
+class ReverbSend;
+}
 
 /**
  * @brief Audio bus for grouping and processing sounds.
@@ -57,11 +60,27 @@ public:
   Bus &operator=(Bus &&) noexcept;
 
   /**
+   * @brief Start the native bus. Called by AudioManager.
+   * @param engine Native engine handle (must be initialized).
+   * @param parent Bus this one plays into, or nullptr for the engine output.
+   * @param send Collects positional sounds for the reverbs (may be null).
+   */
+  void Attach(NativeEngineHandle engine, std::shared_ptr<Bus> parent = nullptr,
+              std::shared_ptr<Detail::ReverbSend> send = nullptr);
+
+  /**
+   * @brief Stop the native bus and forget the engine. Called by AudioManager
+   * on shutdown, so a Bus may safely outlive it.
+   */
+  void Detach();
+
+  /**
    * @brief Route an audio handle through this bus.
    *
    * The handle's current engine volume is captured as its source volume. From
    * then on the bus is the only writer of the handle's volume, which is always
-   * source volume * handle gain * bus volume * duck gain * parent gain.
+   * source volume * handle gain. The bus volume, duck gain and compressor
+   * apply to the sum of all handles.
    * @param engine Native engine handle.
    * @param h Audio handle to route.
    */
@@ -76,16 +95,22 @@ public:
   bool SetHandleGain(AudioHandle h, float gain);
 
   /**
+   * @brief Choose whether a routed handle also feeds the reverbs.
+   * @param h Audio handle previously routed with AddHandle().
+   * @param enabled true to feed the reverbs. Off by default.
+   */
+  void SetHandleReverb(AudioHandle h, bool enabled);
+
+  /**
    * @brief Check whether any routed handle is still playing.
    */
   [[nodiscard]] bool HasActiveHandles() const;
 
   /**
-   * @brief Advance volume fades and apply the final volume to every handle.
+   * @brief Advance volume fades and drop finished handles.
    * @param dt Delta time in seconds.
-   * @param parentGain Output gain of the parent bus (1.0 = no parent).
    */
-  void Update(float dt, float parentGain = 1.0f);
+  void Update(float dt);
 
   /**
    * @brief Set the ducking multiplier. Independent of the bus volume, so
@@ -169,9 +194,9 @@ public:
   [[nodiscard]] float GetCompressorGainReduction() const;
 
 private:
+  friend struct BusImpl;
   std::unique_ptr<BusImpl> m_Impl;
   std::string m_Name;
-  Compressor m_Compressor;
 };
 
 } // namespace Orpheus

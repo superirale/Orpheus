@@ -159,7 +159,6 @@ private:
   float m_MaxLowPassFreq = 22000.0f;
   float m_MaxVolumeReduction = 0.5f;
 
-  float m_TimeSinceLastUpdate = 0.0f;
 };
 
 } // namespace Orpheus

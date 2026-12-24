@@ -28,7 +28,7 @@ A lightweight, FMOD/Wwise-inspired audio engine built on [SoLoud](https://solhsa
 - **HDR Audio** — LUFS loudness normalization (ITU-R BS.1770)
 - **Surround Audio** — 5.1/7.1 speaker layouts with VBAP panning
 - **Ray-traced Acoustics** — Advanced propagation simulation with reflections
-- **Audio Codec** — Vorbis/Opus compression support
+- **Audio Codec** — Vorbis support, plus Opus as a build option
 - **Bus Routing** — Organize audio into Master, SFX, Music channels
 - **Snapshots** — Save/restore mix states with configurable fade times
 - **Voice Pool** — Virtual voices & voice stealing (prevents CPU spikes)
@@ -102,6 +102,8 @@ cmake --build . -j8
 **Requirements:**
 - CMake 3.14+
 - C++17 compiler
+
+To play Opus files, install `opusfile` and configure with `-DORPHEUS_ENABLE_OPUS=ON`.
 
 SoLoud, nlohmann/json, and Catch2 are fetched automatically via CMake FetchContent.
 

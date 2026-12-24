@@ -49,12 +49,12 @@ void OcclusionProcessor::Update(Voice &voice, const Vector3 &listenerPos,
     return;
   }
 
-  m_TimeSinceLastUpdate += dt;
-  if (m_TimeSinceLastUpdate < 1.0f / m_UpdateRate) {
+  voice.timeSinceOcclusionQuery += dt;
+  if (voice.timeSinceOcclusionQuery < 1.0f / m_UpdateRate) {
     SmoothValues(voice, dt);
     return;
   }
-  m_TimeSinceLastUpdate = 0.0f;
+  voice.timeSinceOcclusionQuery = 0.0f;
 
   auto hits = m_QueryCallback(voice.position, listenerPos);
 

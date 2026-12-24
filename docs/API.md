@@ -88,7 +88,8 @@ Virtual voices and voice stealing for CPU management.
 **How it works:**
 - When max voices reached, lowest-priority/least-audible voice is stolen
 - High-priority sounds (255) are never stolen
-- Virtual voices track playback time but produce no audio
+- Virtual voices track playback time but produce no audio. They resume at the position the sound would have reached, or end if it would be over
+- Positional voices beyond `maxDistance` turn virtual, which frees their slot
 - Voices automatically promote from virtual to real when closer/louder
 
 **Example:**
@@ -179,6 +180,7 @@ Spatial audio regions that trigger events based on listener distance. Zones use 
 | `void AddPolygonZone(eventName, points, minY, maxY, fadeDistance)` | Add a 2D polygon zone with height range. |
 
 - **eventName**: Name of a registered event (not a file path)
+- **fadeDistance**: Box and polygon zones play at full volume inside the shape and fade out over this distance around it. `SetZonePosition()` moves the shape; `SetZoneRadii()` does not affect it.
 - **innerRadius**: Full volume distance
 - **outerRadius**: Zero volume distance (sound stops beyond this)
 - **snapshotName**: Snapshot to apply when listener enters zone (optional)
@@ -276,7 +278,7 @@ Audio routing channels with volume control.
 | `void SetTargetVolume(float v, float fadeSeconds = 0)` | Set target with configurable fade time. |
 | `float GetVolume() const` | Get current volume. |
 | `float GetTargetVolume() const` | Get target volume. |
-| `void AddFilter(std::shared_ptr<SoLoud::Filter> f)` | Attach a DSP filter. |
+| `void SetHandleReverb(handle, bool)` | Choose whether a sound routed to this bus feeds the reverbs. Positional sounds do by default. |
 
 **Compressor/Limiter:**
 | Method | Description |
@@ -303,7 +305,9 @@ struct CompressorSettings {
 
 - Events play on the bus named in their descriptor. An empty or unknown bus means `Master`.
 - `MusicManager` segments and stingers use their event's bus, or `Music` if it is unset or `Master`.
-- Buses rewrite the volume of their sounds on every `Update()`, so change volumes through buses instead of SoLoud's `setVolume()`.
+- Every bus plays into `Master`, so the volume and compressor of `Master` act on the whole mix, reverbs included.
+- Compressors run before the bus volume: turning a bus down does not change how much it is compressed. All channels get the same gain, so the stereo image stays put.
+- Buses control the volume of their sounds, so change volumes through buses instead of SoLoud's `setVolume()`.
 
 ---
 
@@ -319,7 +323,7 @@ Loudness normalization using LUFS measurement (ITU-R BS.1770).
 | `bool IsHDREnabled() const` | Check if HDR is enabled. |
 | `float GetMomentaryLUFS() const` | Get 400ms loudness. |
 | `float GetShortTermLUFS() const` | Get 3-second loudness. |
-| `float GetTruePeakDB() const` | Get true peak level in dB. |
+| `float GetTruePeakDB() const` | Get the highest sample level so far in dB (not oversampled). |
 
 ```cpp
 // Enable HDR for streaming platforms
@@ -363,6 +367,8 @@ audio.SetVoiceSurroundGains(handle, gains);
 
 Advanced propagation simulation with reflections and material absorption.
 
+With a geometry callback set, enabling ray tracing makes positional voices quieter and duller when something blocks the direct path, depending on how much sound still arrives over reflections. It is an approximation: reflections are not played as separate echoes, and more rays find more of them. A sound with no path to the listener is silent.
+
 | Method | Description |
 |--------|-------------|
 | `void SetRayTracingEnabled(bool)` | Enable/disable ray tracing. |
@@ -377,6 +383,8 @@ audio.SetRayTracingEnabled(true);
 audio.SetRayCount(64);
 
 // Provide scene geometry callback
+// Called on the thread that calls Update(), up to 9 times per ray, 10 times a
+// second for every positional voice
 audio.SetGeometryCallback([](const AcousticVector& origin,
                              const AcousticVector& dir,
                              float maxDist) -> RayHit {
@@ -385,7 +393,7 @@ audio.SetGeometryCallback([](const AcousticVector& origin,
   return hit;
 });
 
-// Trace paths
+// Or trace paths yourself
 AcousticRayTracer& tracer = audio.GetRayTracer();
 PropagationResult result = tracer.Trace(sourcePos, listenerPos);
 PropagationEffect effect = PropagationEffect::FromResult(result);
@@ -395,12 +403,14 @@ PropagationEffect effect = PropagationEffect::FromResult(result);
 
 ## Audio Codec
 
-Compressed audio support with Vorbis and Opus decoders.
+Decoders for direct access to the samples of compressed files. To just play a file, use an event: events accept WAV, Ogg Vorbis, FLAC and MP3, and also Opus if enabled.
+
+Opus needs the `opusfile` library and a build with `-DORPHEUS_ENABLE_OPUS=ON`. Without it, Opus files fail to load with an error. Opus events are decoded completely before they play, even with `"stream": true`. `CreateDecoder()` also decodes the whole file up front.
 
 | Codec | Use Case | Sample Rate |
 |-------|----------|-------------|
 | Vorbis | Music, ambience | 44.1/48kHz |
-| Opus | Dialogue, SFX | 48kHz |
+| Opus | Dialogue, SFX | 48kHz, always stereo |
 
 | Method | Description |
 |--------|-------------|
@@ -456,6 +466,8 @@ audio.ResetEventVolume("music", 0.5f);
 
 Reverb buses provide environment-based spatial coloration without duplicating effects per sound instance. Sounds send signal **to** reverb buses (not play on them), enabling efficient shared DSP.
 
+All positional sounds feed every reverb bus and every enabled convolution reverb; 2D sounds, music and audio zones stay dry. The send follows the volume of the sound and its bus.
+
 ### Core API
 
 | Method | Description |
@@ -474,10 +486,12 @@ Impulse response (IR) based reverb for realistic acoustic spaces:
 
 | Method | Description |
 |--------|--------------| 
-| `bool CreateConvolutionReverb(name, irPath)` | Create reverb from IR WAV file. |
-| `void SetConvolutionReverbWet(name, wet)` | Set wet/dry mix (0.0-1.0). |
+| `bool CreateConvolutionReverb(name, irPath)` | Create reverb from an IR audio file. Returns `false` before `Init()` or if the file cannot be loaded. |
+| `void SetConvolutionReverbWet(name, wet)` | Set the reverb level (0.0-1.0). |
 | `void SetConvolutionReverbEnabled(name, enabled)` | Enable/disable the reverb. |
-| `ConvolutionReverb* GetConvolutionReverb(name)` | Get reverb by name. |
+| `ConvolutionReverb* GetConvolutionReverb(name)` | Get reverb by name. Do not load another IR or reset it while it plays; create it again instead. |
+
+Impulse responses are scaled to the same energy, so the level does not depend on how loud the recording is.
 
 ```cpp
 // Load cathedral impulse response
@@ -502,7 +516,9 @@ Reverb zones define spatial regions where reverb influence fades in/out based on
 
 - **innerRadius**: Full reverb influence at this distance
 - **outerRadius**: Zero influence beyond this distance
-- **priority**: Higher priority zones take precedence in overlaps
+- **priority**: Stored, but not used yet: overlapping zones of a reverb bus use the strongest influence
+
+The influence scales the wet level of the reverb bus. A reverb bus without any zone always plays at its wet level.
 
 **Example:**
 ```cpp
@@ -533,7 +549,7 @@ while (running) {
 
 | Parameter | Range | Description |
 |-----------|-------|-------------|
-| `wet` | 0.0-1.0 | Wet/dry mix (0 = dry, 1 = fully wet) |
+| `wet` | 0.0-1.0 | Level of the reverb added to the dry sound |
 | `roomSize` | 0.0-1.0 | Room size (larger = longer decay) |
 | `damp` | 0.0-1.0 | High frequency damping (higher = darker sound) |
 | `width` | 0.0-1.0 | Stereo width (0 = mono, 1 = full stereo) |

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 
 namespace Orpheus {
 
@@ -81,50 +82,70 @@ public:
   [[nodiscard]] bool IsEnabled() const { return m_Enabled; }
 
   /**
-   * @brief Process audio samples in-place.
+   * @brief Change the sample rate used for the attack and release times.
+   */
+  void SetSampleRate(float sampleRate) {
+    if (sampleRate != m_SampleRate) {
+      m_SampleRate = sampleRate;
+      UpdateCoefficients();
+    }
+  }
+
+  /**
+   * @brief Process one channel of audio in-place.
    * @param samples Pointer to audio sample buffer.
    * @param numSamples Number of samples to process.
    */
   void Process(float *samples, size_t numSamples) {
-    if (!m_Enabled || samples == nullptr || numSamples == 0) {
+    ProcessPlanar(samples, numSamples, 1);
+  }
+
+  /**
+   * @brief Process several channels in-place with the same gain.
+   *
+   * The loudest channel drives the gain, so the stereo image does not shift.
+   * @param buffer Channels stored one after another, numSamples each.
+   * @param numSamples Number of samples per channel.
+   * @param numChannels Number of channels.
+   */
+  void ProcessPlanar(float *buffer, size_t numSamples, size_t numChannels) {
+    if (!m_Enabled || buffer == nullptr || numSamples == 0) {
       return;
     }
 
+    const float ceiling = DbToLinear(m_Settings.threshold);
+    const float makeup = DbToLinear(m_Settings.makeupGain);
     for (size_t i = 0; i < numSamples; ++i) {
-      float input = samples[i];
-      float inputLevel = std::abs(input);
-
-      // Convert to dB
-      float inputDb = LinearToDb(inputLevel);
+      float level = 0.0f;
+      for (size_t c = 0; c < numChannels; ++c) {
+        level = (std::max)(level, std::abs(buffer[c * numSamples + i]));
+      }
 
       // Calculate gain reduction
       float gainReductionDb = 0.0f;
-      if (inputDb > m_Settings.threshold) {
+      const float excess = LinearToDb(level) - m_Settings.threshold;
+      if (excess > 0.0f) {
+        gainReductionDb =
+            m_Settings.limiterMode
+                ? -excess
+                : excess / (std::max)(1.0f, m_Settings.ratio) - excess;
+      }
+
+      // Attack while more reduction is needed, release otherwise
+      const float coeff =
+          gainReductionDb < m_Envelope ? m_AttackCoeff : m_ReleaseCoeff;
+      m_Envelope = coeff * (m_Envelope - gainReductionDb) + gainReductionDb;
+
+      const float gain = DbToLinear(m_Envelope);
+      for (size_t c = 0; c < numChannels; ++c) {
+        float &sample = buffer[c * numSamples + i];
+        sample *= gain;
         if (m_Settings.limiterMode) {
-          // Hard limiter: reduce everything above threshold
-          gainReductionDb = m_Settings.threshold - inputDb;
-        } else {
-          // Compressor: apply ratio
-          float excess = inputDb - m_Settings.threshold;
-          float compressed = excess / m_Settings.ratio;
-          gainReductionDb = compressed - excess;
+          // Catch the peaks that get through during the attack
+          sample = std::clamp(sample, -ceiling, ceiling);
         }
+        sample *= makeup;
       }
-
-      // Apply envelope (attack/release smoothing)
-      if (gainReductionDb < m_Envelope) {
-        // Attack (getting louder, need more reduction)
-        m_Envelope =
-            m_AttackCoeff * (m_Envelope - gainReductionDb) + gainReductionDb;
-      } else {
-        // Release (getting quieter, less reduction needed)
-        m_Envelope =
-            m_ReleaseCoeff * (m_Envelope - gainReductionDb) + gainReductionDb;
-      }
-
-      // Apply gain reduction + makeup gain
-      float outputGain = DbToLinear(m_Envelope + m_Settings.makeupGain);
-      samples[i] = input * outputGain;
     }
   }
 

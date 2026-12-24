@@ -12,7 +12,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 namespace Orpheus {
@@ -196,6 +198,13 @@ public:
   }
 
   /**
+   * @brief Check if there is any scene geometry to trace against.
+   */
+  [[nodiscard]] bool HasGeometry() const {
+    return static_cast<bool>(m_GeometryCallback);
+  }
+
+  /**
    * @brief Set number of rays to cast.
    */
   void SetRayCount(int count) { m_RayCount = std::clamp(count, 8, 1024); }
@@ -213,6 +222,7 @@ public:
   PropagationResult Trace(const AcousticVector &source,
                           const AcousticVector &listener) {
     PropagationResult result;
+    m_Seed = 12345; // The same scene always gives the same result
 
     // Calculate direct path
     AcousticVector toListener = listener - source;
@@ -292,7 +302,7 @@ private:
                                       m_MaxDistance - ray.distance);
 
       if (!hit.hit) {
-        break; // Ray escaped scene
+        hit.distance = m_MaxDistance - ray.distance; // Ray escapes the scene
       }
 
       // Check if ray passes near listener before hitting surface
@@ -316,6 +326,10 @@ private:
 
           result.paths.push_back(path);
         }
+      }
+
+      if (!hit.hit) {
+        break;
       }
 
       // Update ray after reflection
@@ -373,14 +387,14 @@ private:
     return 1.0f / (1.0f + distance * distance * 0.01f);
   }
 
-  float RandomFloat() const {
+  float RandomFloat() {
     // Simple LCG random
-    static uint32_t seed = 12345;
-    seed = seed * 1103515245 + 12345;
-    return static_cast<float>(seed & 0x7FFFFFFF) / 2147483647.0f;
+    m_Seed = m_Seed * 1103515245u + 12345u;
+    return static_cast<float>(m_Seed & 0x7FFFFFFF) / 2147483647.0f;
   }
 
   GeometryCallback m_GeometryCallback;
+  uint32_t m_Seed = 12345;
   int m_RayCount = 64;
   float m_MaxDistance = 100.0f;
   bool m_Enabled = false;

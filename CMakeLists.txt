@@ -20,6 +20,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(ORPHEUS_BUILD_EXAMPLES "Build example applications" ON)
 option(ORPHEUS_BUILD_TESTS "Build unit tests" ON)
 option(ORPHEUS_USE_PCH "Use precompiled headers" ON)
+option(ORPHEUS_ENABLE_OPUS "Decode Opus files (needs the opusfile library)" OFF)
 
 # -----------------------------------------------------------------------------
 # Find or Fetch SoLoud dependency
@@ -266,6 +267,8 @@ set(ORPHEUS_SOURCES
     src/ReverbZone.cpp
     src/SoundBank.cpp
     src/ResourceIO.cpp
+    src/AudioCodec.cpp
+    src/ConvolutionReverb.cpp
     src/Event.cpp
     src/AudioZone.cpp
     src/Ducker.cpp
@@ -317,6 +320,14 @@ else()
     target_link_libraries(orpheus PRIVATE ${SOLOUD_LIBRARIES})
 endif()
 
+# Optional Opus decoding
+if(ORPHEUS_ENABLE_OPUS)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(OPUSFILE REQUIRED IMPORTED_TARGET opusfile)
+    target_link_libraries(orpheus PRIVATE PkgConfig::OPUSFILE)
+    target_compile_definitions(orpheus PRIVATE ORPHEUS_HAS_OPUS)
+endif()
+
 # -----------------------------------------------------------------------------
 # Emscripten-specific settings (library-level)
 # -----------------------------------------------------------------------------
@@ -334,9 +345,11 @@ if(EMSCRIPTEN)
     # wasm-ld will reject it even if the object itself never uses atomics.
     # These flags are safe for single-threaded code — they only enable
     # the WebAssembly extensions at the ISA level.
-    target_compile_options(orpheus PRIVATE -matomics -mbulk-memory)
+    # -pthread provides the real mutexes SoLoud and std::mutex need; without it
+    # recent Emscripten versions fail to link pthread_mutex_lock.
+    target_compile_options(orpheus PRIVATE -pthread -matomics -mbulk-memory)
     if(SOLOUD_FETCHED)
-        target_compile_options(soloud_fetched PRIVATE -matomics -mbulk-memory)
+        target_compile_options(soloud_fetched PRIVATE -pthread -matomics -mbulk-memory)
     endif()
 endif()
 
@@ -400,6 +413,7 @@ if(EMSCRIPTEN)
         ${SOLOUD_INCLUDE_DIR}
         include)
     target_compile_options(orpheus_web_backend PRIVATE
+        -pthread
         -matomics
         -mbulk-memory)
     target_link_options(orpheus_web_backend PRIVATE
@@ -414,7 +428,7 @@ if(EMSCRIPTEN)
     # example_web.cpp must also be compiled with atomics+bulk-memory because
     # -sWASM_WORKERS=1 emits --shared-memory at link time, which requires ALL .o
     # files to declare they support those features.
-    target_compile_options(orpheus_web PRIVATE -matomics -mbulk-memory)
+    target_compile_options(orpheus_web PRIVATE -pthread -matomics -mbulk-memory)
 
 
     # .html suffix is required for --shell-file to produce an HTML output
@@ -436,6 +450,7 @@ if(EMSCRIPTEN)
         "-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap',\
 'HEAPU8','HEAPU16','HEAPU32','HEAP8','HEAP16','HEAP32','HEAPF32','HEAPF64']"
         # AudioWorklet backend requires atomics + bulk-memory on the linker line too
+        -pthread
         -matomics
         -mbulk-memory
         # Enable Emscripten's AudioWorklet + Wasm Workers infrastructure
@@ -559,6 +574,8 @@ if(ORPHEUS_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${JSON_INCLUDE_DIR}
     )
+    target_compile_definitions(orpheus_tests PRIVATE
+        ORPHEUS_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     if(WIN32)
         target_compile_definitions(orpheus_tests PRIVATE NOMINMAX)
     endif()

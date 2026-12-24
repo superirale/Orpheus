@@ -21,17 +21,12 @@ class HDRFilterInstance : public SoLoud::FilterInstance {
 public:
   explicit HDRFilterInstance(HDRMixer *mixer) : m_Mixer(mixer) {}
 
-  void filterChannel(float *aBuffer, unsigned int aSamples, float aSamplerate,
-                     SoLoud::time aTime, unsigned int aChannel,
-                     unsigned int aChannels) override {
+  void filter(float *aBuffer, unsigned int aSamples, unsigned int aChannels,
+              float aSamplerate, SoLoud::time aTime) override {
     (void)aSamplerate;
     (void)aTime;
-    (void)aChannels;
-    // Only process left channel (channel 0) to avoid double processing
-    // HDRMixer handles mono processing for LUFS measurement
-    if (aChannel == 0 && m_Mixer) {
-      m_Mixer->Process(aBuffer, aSamples);
-    }
+    if (m_Mixer)
+      m_Mixer->ProcessPlanar(aBuffer, aSamples, aChannels);
   }
 
 private:

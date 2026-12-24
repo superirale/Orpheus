@@ -1,4 +1,5 @@
 #include "ResourceIO.h"
+#include "../include/AudioCodec.h"
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -6,6 +7,9 @@
 #include <iterator>
 #include <soloud_wav.h>
 #include <soloud_wavstream.h>
+#ifdef ORPHEUS_HAS_OPUS
+#include <opusfile.h>
+#endif
 
 namespace Orpheus::Detail {
 namespace {
@@ -67,10 +71,63 @@ Result<std::shared_ptr<ReaderFile>> Open(const std::string &path,
     return Error(ErrorCode::Unknown, "Resource '" + path + "': " + e.what());
   }
 }
+
+// SoLoud has no Opus support, so decode up front and play the samples.
+Result<LoadedSound> LoadOpus(const std::string &path,
+                             const ResourceProvider &provider) {
+  auto file = ReadResourceText(path, provider);
+  if (!file)
+    return file.GetError();
+  auto decoded = DecodeOpus({file.Value().begin(), file.Value().end()});
+  if (!decoded)
+    return Error(decoded.GetError().Code(),
+                 "Cannot load audio '" + path +
+                     "': " + decoded.GetError().Message());
+  const auto &samples = decoded.Value();
+  const std::size_t frames = samples.size() / 2;
+  std::vector<float> planar(samples.size());
+  for (std::size_t i = 0; i < frames; ++i) {
+    planar[i] = samples[2 * i];
+    planar[frames + i] = samples[2 * i + 1];
+  }
+  auto wav = std::make_shared<SoLoud::Wav>();
+  wav->loadRawWave(planar.data(), static_cast<unsigned int>(planar.size()),
+                   48000.0f, 2, true);
+  LoadedSound sound;
+  sound.length = wav->getLength();
+  sound.source = std::move(wav);
+  return sound;
+}
 } // namespace
+
+Result<std::vector<float>> DecodeOpus(const std::vector<unsigned char> &file) {
+#ifdef ORPHEUS_HAS_OPUS
+  OggOpusFile *opus = op_open_memory(file.data(), file.size(), nullptr);
+  if (!opus)
+    return Error(ErrorCode::InvalidFormat, "not a valid Ogg Opus file");
+  std::vector<float> samples;
+  float block[5760 * 2]; // the longest Opus packet, in stereo
+  int frames;
+  while ((frames = op_read_float_stereo(opus, block, 5760 * 2)) > 0 ||
+         frames == OP_HOLE) { // OP_HOLE: damaged data was skipped
+    if (frames > 0)
+      samples.insert(samples.end(), block, block + 2 * frames);
+  }
+  op_free(opus);
+  if (frames < 0 || samples.empty())
+    return Error(ErrorCode::InvalidFormat, "corrupt Ogg Opus file");
+  return samples;
+#else
+  (void)file;
+  return Error(ErrorCode::InvalidFormat,
+               "this build has no Opus support (ORPHEUS_ENABLE_OPUS is off)");
+#endif
+}
 
 Result<LoadedSound> LoadSound(const std::string &path, bool stream,
                               const ResourceProvider &provider) {
+  if (DecoderFactory::DetectCodec(path) == AudioCodec::Opus)
+    return LoadOpus(path, provider);
   LoadedSound sound;
   std::shared_ptr<ReaderFile> reader;
   if (provider) {
@@ -104,6 +161,7 @@ Result<LoadedSound> LoadSound(const std::string &path, bool stream,
             ((duration <= 0 || !std::isfinite(duration))
                  ? " (invalid decoded length)"
                  : ""));
+  sound.length = duration;
   return sound;
 }
 
@@ -113,11 +171,11 @@ Result<std::string> ReadResourceText(const std::string &path,
     std::ifstream file(path, std::ios::binary);
     if (!file)
       return Error(ErrorCode::FileNotFound,
-                   "Failed to open JSON file: " + path);
+                   "Failed to open file: " + path);
     std::string text((std::istreambuf_iterator<char>(file)), {});
     if (file.bad())
       return Error(ErrorCode::InvalidFormat,
-                   "Failed to read JSON file: " + path);
+                   "Failed to read file: " + path);
     return text;
   }
   auto opened = Open(path, provider);
@@ -129,7 +187,7 @@ Result<std::string> ReadResourceText(const std::string &path,
                  file->length()) != file->length() ||
       file->Failed())
     return Error(ErrorCode::InvalidFormat,
-                 "Failed to read JSON resource: " + path);
+                 "Failed to read resource: " + path);
   return text;
 }
 } // namespace Orpheus::Detail

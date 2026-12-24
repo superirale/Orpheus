@@ -3,6 +3,7 @@
 #include <memory>
 #include <soloud.h>
 #include <soloud_file.h>
+#include <vector>
 
 namespace Orpheus::Detail {
 // Members are ordered so the source stops/destroys its instances before its
@@ -18,16 +19,20 @@ struct LoadedSound {
       reader.reset();
       reader = std::move(other.reader);
       source = std::move(other.source);
+      length = other.length;
     }
     return *this;
   }
   std::shared_ptr<SoLoud::File> reader;
   std::shared_ptr<SoLoud::AudioSource> source;
+  double length = 0; // seconds
 };
 Result<LoadedSound> LoadSound(const std::string &path, bool stream,
                               const ResourceProvider &provider);
 Result<std::string> ReadResourceText(const std::string &path,
                                      const ResourceProvider &provider);
+// Decodes a complete Ogg Opus file to interleaved 48 kHz stereo.
+Result<std::vector<float>> DecodeOpus(const std::vector<unsigned char> &file);
 struct PlayingSound {
   SoLoud::handle handle;
   LoadedSound sound;

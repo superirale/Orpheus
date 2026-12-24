@@ -19,7 +19,8 @@ jobs:
           - os: ubuntu-latest
             install_deps: |
               sudo apt-get update
-              sudo apt-get install -y libasound2-dev libpulse-dev
+              sudo apt-get install -y libasound2-dev libpulse-dev libopusfile-dev
+            cmake_args: -DORPHEUS_ENABLE_OPUS=ON
           - os: macos-latest
             install_deps: echo "No extra deps needed on macOS"
           - os: windows-latest
@@ -33,7 +34,7 @@ jobs:
         run: ${{ matrix.install_deps }}
 
       - name: Configure CMake
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DORPHEUS_BUILD_TESTS=ON
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DORPHEUS_BUILD_TESTS=ON ${{ matrix.cmake_args }}
 
       - name: Build
         run: cmake --build build --parallel --config Release
@@ -69,6 +70,15 @@ jobs:
               exit 1
             fi
           fi
+
+      - name: Build a project against the installed package
+        shell: bash
+        run: |
+          cmake --install build --config Release --prefix "$PWD/install"
+          cmake -S tests/package -B build-package -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$PWD/install"
+          cmake --build build-package --config Release
+          ctest --test-dir build-package -C Release --output-on-failure
 
   build-android:
     name: Build (Android ${{ matrix.abi }})

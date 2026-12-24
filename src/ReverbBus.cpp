@@ -1,4 +1,6 @@
 #include "../include/ReverbBus.h"
+#include "../include/Bus.h"
+#include "BusFilters_Internal.h"
 
 #include <algorithm>
 
@@ -11,8 +13,12 @@ namespace Orpheus {
 // PIMPL implementation struct
 struct ReverbBusImpl {
   std::string name;
-  SoLoud::Bus bus;
+  std::shared_ptr<Detail::ReverbSend> send;
+  Detail::SendReceiver receiver;
+  // Freeverb outputs only the wet signal; the fader sets its level.
   SoLoud::FreeverbFilter reverb;
+  Detail::FaderFilter fader;
+  std::unique_ptr<SoLoud::Bus> bus = std::make_unique<SoLoud::Bus>();
   SoLoud::Soloud *engine = nullptr;
   SoLoud::handle busHandle = 0;
 
@@ -22,6 +28,27 @@ struct ReverbBusImpl {
   float width = 1.0f;
   bool freeze = false;
   bool active = false;
+  float influence = 1.0f;
+
+  void SetFilter(unsigned int slot, unsigned int parameter, float value,
+                 float fadeTime = 0.0f) {
+    if (!engine || busHandle == 0)
+      return;
+    if (fadeTime > 0.0f) {
+      // Setting it first cancels a running fade, which SoLoud would otherwise
+      // finish when the new target equals the current value.
+      engine->setFilterParameter(
+          busHandle, slot, parameter,
+          engine->getFilterParameter(busHandle, slot, parameter));
+      engine->fadeFilterParameter(busHandle, slot, parameter, value, fadeTime);
+    } else {
+      engine->setFilterParameter(busHandle, slot, parameter, value);
+    }
+  }
+  void ApplyWet(float fadeTime) {
+    SetFilter(kFader, 0, wet * influence, fadeTime);
+  }
+  static constexpr unsigned int kReverb = 0, kFader = 1;
 };
 
 ReverbBus::ReverbBus(const std::string &name)
@@ -34,26 +61,59 @@ ReverbBus::~ReverbBus() = default;
 ReverbBus::ReverbBus(ReverbBus &&) noexcept = default;
 ReverbBus &ReverbBus::operator=(ReverbBus &&) noexcept = default;
 
-bool ReverbBus::Init(NativeEngineHandle engine) {
+bool ReverbBus::Init(NativeEngineHandle engine,
+                     std::shared_ptr<Detail::ReverbSend> send, Bus *output) {
+  Shutdown();
   auto *soloudEngine = static_cast<SoLoud::Soloud *>(engine.ptr);
   if (!soloudEngine)
     return false;
 
-  m_Impl->reverb.setParams(m_Impl->freeze ? 1.0f : 0.0f, m_Impl->roomSize,
-                           m_Impl->damp, m_Impl->width);
-  m_Impl->bus.setFilter(0, &m_Impl->reverb);
+  auto &impl = *m_Impl;
+  impl.reverb.setParams(impl.freeze ? 1.0f : 0.0f, impl.roomSize, impl.damp,
+                        impl.width);
+  impl.bus->setFilter(ReverbBusImpl::kReverb, &impl.reverb);
+  impl.bus->setFilter(ReverbBusImpl::kFader, &impl.fader);
+  const auto rate = static_cast<float>(soloudEngine->getBackendSamplerate());
+  impl.bus->mBaseSamplerate = rate;
 
-  m_Impl->busHandle = soloudEngine->play(m_Impl->bus);
-  if (m_Impl->busHandle == 0) {
+  impl.busHandle = soloudEngine->play(*impl.bus, 1.0f, 0.0f, true);
+  if (impl.busHandle == 0)
     return false;
-  }
-
-  soloudEngine->setFilterParameter(m_Impl->busHandle, 0,
-                                   SoLoud::FreeverbFilter::WET, m_Impl->wet);
-
-  m_Impl->engine = soloudEngine;
-  m_Impl->active = true;
+  impl.engine = soloudEngine;
+  impl.send = std::move(send);
+  impl.receiver.send = impl.send.get();
+  impl.receiver.mBaseSamplerate = rate;
+  const auto input = impl.bus->play(impl.receiver);
+  soloudEngine->setPanAbsolute(input, 1, 1);
+  soloudEngine->setPanAbsolute(impl.busHandle, 1, 1);
+  if (output)
+    static_cast<SoLoud::Bus *>(output->Raw().ptr)->annexSound(impl.busHandle);
+  impl.ApplyWet(0.0f);
+  soloudEngine->setPause(impl.busHandle, false);
+  impl.active = true;
   return true;
+}
+
+void ReverbBus::Shutdown() {
+  auto &impl = *m_Impl;
+  if (!impl.engine)
+    return;
+  impl.engine->stop(impl.busHandle);
+  impl.bus = std::make_unique<SoLoud::Bus>();
+  impl.receiver.mSoloud = nullptr;
+  impl.busHandle = 0;
+  impl.engine = nullptr;
+  impl.send.reset();
+  impl.receiver.send = nullptr;
+  impl.active = false;
+}
+
+void ReverbBus::SetZoneInfluence(float influence) {
+  influence = std::clamp(influence, 0.0f, 1.0f);
+  if (influence == m_Impl->influence)
+    return;
+  m_Impl->influence = influence;
+  m_Impl->ApplyWet(0.1f); // short fade for smoothness
 }
 
 void ReverbBus::ApplyPreset(ReverbPreset preset) {
@@ -85,83 +145,42 @@ void ReverbBus::SetParams(float wet, float roomSize, float damp, float width) {
   m_Impl->reverb.setParams(m_Impl->freeze ? 1.0f : 0.0f, m_Impl->roomSize,
                            m_Impl->damp, m_Impl->width);
 
-  if (m_Impl->engine && m_Impl->busHandle != 0) {
-    m_Impl->engine->setFilterParameter(
-        m_Impl->busHandle, 0, SoLoud::FreeverbFilter::WET, m_Impl->wet);
-    m_Impl->engine->setFilterParameter(m_Impl->busHandle, 0,
-                                       SoLoud::FreeverbFilter::ROOMSIZE,
-                                       m_Impl->roomSize);
-    m_Impl->engine->setFilterParameter(
-        m_Impl->busHandle, 0, SoLoud::FreeverbFilter::DAMP, m_Impl->damp);
-    m_Impl->engine->setFilterParameter(
-        m_Impl->busHandle, 0, SoLoud::FreeverbFilter::WIDTH, m_Impl->width);
-  }
+  m_Impl->ApplyWet(0.0f);
+  m_Impl->SetFilter(ReverbBusImpl::kReverb, SoLoud::FreeverbFilter::ROOMSIZE,
+                    m_Impl->roomSize);
+  m_Impl->SetFilter(ReverbBusImpl::kReverb, SoLoud::FreeverbFilter::DAMP,
+                    m_Impl->damp);
+  m_Impl->SetFilter(ReverbBusImpl::kReverb, SoLoud::FreeverbFilter::WIDTH,
+                    m_Impl->width);
 }
 
 void ReverbBus::SetWet(float wet, float fadeTime) {
   m_Impl->wet = std::clamp(wet, 0.0f, 1.0f);
-  if (m_Impl->engine && m_Impl->busHandle != 0) {
-    if (fadeTime > 0.0f) {
-      m_Impl->engine->fadeFilterParameter(m_Impl->busHandle, 0,
-                                          SoLoud::FreeverbFilter::WET,
-                                          m_Impl->wet, fadeTime);
-    } else {
-      m_Impl->engine->setFilterParameter(
-          m_Impl->busHandle, 0, SoLoud::FreeverbFilter::WET, m_Impl->wet);
-    }
-  }
+  m_Impl->ApplyWet(fadeTime);
 }
 
 void ReverbBus::SetRoomSize(float roomSize, float fadeTime) {
   m_Impl->roomSize = std::clamp(roomSize, 0.0f, 1.0f);
-  if (m_Impl->engine && m_Impl->busHandle != 0) {
-    if (fadeTime > 0.0f) {
-      m_Impl->engine->fadeFilterParameter(m_Impl->busHandle, 0,
-                                          SoLoud::FreeverbFilter::ROOMSIZE,
-                                          m_Impl->roomSize, fadeTime);
-    } else {
-      m_Impl->engine->setFilterParameter(m_Impl->busHandle, 0,
-                                         SoLoud::FreeverbFilter::ROOMSIZE,
-                                         m_Impl->roomSize);
-    }
-  }
+  m_Impl->SetFilter(ReverbBusImpl::kReverb, SoLoud::FreeverbFilter::ROOMSIZE,
+                    m_Impl->roomSize, fadeTime);
 }
 
 void ReverbBus::SetDamp(float damp, float fadeTime) {
   m_Impl->damp = std::clamp(damp, 0.0f, 1.0f);
-  if (m_Impl->engine && m_Impl->busHandle != 0) {
-    if (fadeTime > 0.0f) {
-      m_Impl->engine->fadeFilterParameter(m_Impl->busHandle, 0,
-                                          SoLoud::FreeverbFilter::DAMP,
-                                          m_Impl->damp, fadeTime);
-    } else {
-      m_Impl->engine->setFilterParameter(
-          m_Impl->busHandle, 0, SoLoud::FreeverbFilter::DAMP, m_Impl->damp);
-    }
-  }
+  m_Impl->SetFilter(ReverbBusImpl::kReverb, SoLoud::FreeverbFilter::DAMP,
+                    m_Impl->damp, fadeTime);
 }
 
 void ReverbBus::SetWidth(float width, float fadeTime) {
   m_Impl->width = std::clamp(width, 0.0f, 1.0f);
-  if (m_Impl->engine && m_Impl->busHandle != 0) {
-    if (fadeTime > 0.0f) {
-      m_Impl->engine->fadeFilterParameter(m_Impl->busHandle, 0,
-                                          SoLoud::FreeverbFilter::WIDTH,
-                                          m_Impl->width, fadeTime);
-    } else {
-      m_Impl->engine->setFilterParameter(
-          m_Impl->busHandle, 0, SoLoud::FreeverbFilter::WIDTH, m_Impl->width);
-    }
-  }
+  m_Impl->SetFilter(ReverbBusImpl::kReverb, SoLoud::FreeverbFilter::WIDTH,
+                    m_Impl->width, fadeTime);
 }
 
 void ReverbBus::SetFreeze(bool freeze) {
   m_Impl->freeze = freeze;
-  if (m_Impl->engine && m_Impl->busHandle != 0) {
-    m_Impl->engine->setFilterParameter(m_Impl->busHandle, 0,
-                                       SoLoud::FreeverbFilter::FREEZE,
-                                       freeze ? 1.0f : 0.0f);
-  }
+  m_Impl->SetFilter(ReverbBusImpl::kReverb, SoLoud::FreeverbFilter::FREEZE,
+                    freeze ? 1.0f : 0.0f);
 }
 
 float ReverbBus::GetWet() const { return m_Impl->wet; }
@@ -172,18 +191,11 @@ bool ReverbBus::IsFreeze() const { return m_Impl->freeze; }
 bool ReverbBus::IsActive() const { return m_Impl->active; }
 const std::string &ReverbBus::GetName() const { return m_Impl->name; }
 
-NativeBusHandle ReverbBus::GetBus() { return NativeBusHandle{&m_Impl->bus}; }
+NativeBusHandle ReverbBus::GetBus() { return NativeBusHandle{m_Impl->bus.get()}; }
 AudioHandle ReverbBus::GetBusHandle() const {
   return static_cast<AudioHandle>(m_Impl->busHandle);
 }
 
-void ReverbBus::SendToReverb(NativeEngineHandle engine, AudioHandle audioHandle,
-                             float sendLevel) {
-  if (!m_Impl->active || m_Impl->busHandle == 0)
-    return;
-  (void)engine;
-  (void)audioHandle;
-  (void)sendLevel;
-}
+void ReverbBus::SendToReverb(NativeEngineHandle, AudioHandle, float) {}
 
 } // namespace Orpheus
