@@ -26,7 +26,7 @@ A lightweight, FMOD/Wwise-inspired audio engine built on [SoLoud](https://solhsa
 - **Compressor/Limiter** — Dynamic range control on buses
 - **Convolution Reverb** — Impulse response based realistic reverb
 - **HDR Audio** — LUFS loudness normalization (ITU-R BS.1770)
-- **Surround Audio** — 5.1/7.1 speaker layouts with VBAP panning
+- **Surround Audio** — 5.1/7.1 output with VBAP panning (desktop)
 - **Ray-traced Acoustics** — Advanced propagation simulation with reflections
 - **Audio Codec** — Vorbis support, plus Opus as a build option
 - **Bus Routing** — Organize audio into Master, SFX, Music channels

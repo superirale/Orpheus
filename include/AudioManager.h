@@ -122,9 +122,13 @@ public:
 
   /**
    * @brief Initialize the audio engine.
+   * @param layout Speakers to mix for: Mono, Stereo, Surround51 or
+   * Surround71. The system mixes down if the device has fewer. If the layout
+   * cannot be opened, as on Android and the web, output is stereo; check
+   * GetSpeakerLayout().
    * @return Status indicating success or error.
    */
-  Status Init();
+  Status Init(SpeakerLayout layout = SpeakerLayout::Stereo);
 
   /**
    * @brief Initialize without opening an audio device.
@@ -132,9 +136,11 @@ public:
    * Nothing is audible; the caller pulls audio with SoLoud's mix() through
    * GetNativeEngine(). Intended for tests, servers and offline rendering.
    * Requires a SoLoud built with the null driver (WITH_NULL).
+   * 5.1 and 7.1 audio is ordered as in Channel51 and Channel71.
    * @return Status indicating success or error.
    */
-  Status InitHeadless(uint32_t sampleRate = 44100, uint32_t bufferSize = 512);
+  Status InitHeadless(uint32_t sampleRate = 44100, uint32_t bufferSize = 512,
+                      SpeakerLayout layout = SpeakerLayout::Stereo);
 
   /**
    * @brief Shutdown the audio engine.
@@ -514,29 +520,34 @@ public:
   /// @{
 
   /**
-   * @brief Get the detected speaker layout.
-   * @return Current speaker layout based on audio backend.
+   * @brief Get the layout that sounds are mixed for.
+   *
+   * Positional sounds follow it automatically; the methods below override
+   * that for single voices.
    */
   [[nodiscard]] SpeakerLayout GetSpeakerLayout() const;
 
   /**
-   * @brief Set surround speaker gains for a voice.
-   * @param handle Voice handle.
-   * @param gains Speaker gains from SurroundPanner.
+   * @brief Choose the speakers of a voice instead of using its position.
+   *
+   * Stays in effect until the voice ends. Distance still applies.
+   * @param handle Voice ID, or a handle from PlayEventDirect().
+   * @param gains Speaker gains for the layout of GetSpeakerLayout().
    */
   void SetVoiceSurroundGains(AudioHandle handle, const SpeakerGains &gains);
 
   /**
-   * @brief Set LFE gain for a voice (explicit routing).
-   * @param handle Voice handle.
+   * @brief Set LFE gain for a voice (explicit routing). 5.1 and 7.1 only.
+   * @param handle Voice ID, or a handle from PlayEventDirect().
    * @param lfeGain LFE level (0.0-1.0). LFE is intentional, never automatic.
    */
   void SetVoiceLFEGain(AudioHandle handle, float lfeGain);
 
   /**
-   * @brief Apply center channel bias to a voice.
-   * @param handle Voice handle.
-   * @param centerBias Center emphasis (0.0-1.0).
+   * @brief Move a voice from the front speakers to the center one. 5.1 and 7.1
+   * only.
+   * @param handle Voice ID, or a handle from PlayEventDirect().
+   * @param centerBias 0.0 (no change) to 1.0 (all of it).
    */
   void SetVoiceCenterBias(AudioHandle handle, float centerBias);
 

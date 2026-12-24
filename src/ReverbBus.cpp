@@ -85,7 +85,8 @@ bool ReverbBus::Init(NativeEngineHandle engine,
   impl.receiver.mBaseSamplerate = rate;
   const auto input = impl.bus->play(impl.receiver);
   soloudEngine->setPanAbsolute(input, 1, 1);
-  soloudEngine->setPanAbsolute(impl.busHandle, 1, 1);
+  Detail::SetSpeakers(*soloudEngine, impl.busHandle,
+                      Detail::ReverbSpeakers(soloudEngine->getBackendChannels()));
   if (output)
     static_cast<SoLoud::Bus *>(output->Raw().ptr)->annexSound(impl.busHandle);
   impl.ApplyWet(0.0f);

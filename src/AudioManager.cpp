@@ -13,10 +13,13 @@
 #include "../include/VoicePool.h"
 #include "BusFilters_Internal.h"
 #include "HDRFilter_Internal.h"
+#include "MixLoad_Internal.h"
 #include "ResourceIO.h"
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
+#include <map>
 #include <mutex>
 #include <random>
 #include <unordered_map>
@@ -101,6 +104,14 @@ public:
   HDRMixer hdrMixer;
   std::unique_ptr<HDRFilter> hdrFilter;
 
+  // Profiling and output, in the order they run after mixing
+  Detail::MixLoad mixLoad;
+  Detail::MixLoadFilter loadBegin{&mixLoad, false}, loadEnd{&mixLoad, true};
+  Detail::DeviceOrderFilter deviceOrder;
+
+  // Speaker settings of sounds from PlayEventDirect()
+  std::unordered_map<AudioHandle, VoiceSpeakers> directSpeakers;
+
   // Ray-traced Acoustics
   AcousticRayTracer rayTracer;
 
@@ -127,7 +138,7 @@ public:
     hdrFilter = std::make_unique<HDRFilter>(&hdrMixer);
     ReserveEngineVoices();
     buses["Master"] = std::make_shared<Bus>("Master");
-    buses["Master"]->Attach(engineHandle, nullptr, reverbSend);
+    buses["Master"]->Attach(engineHandle, nullptr, reverbSend, &mixLoad);
     buses["SFX"] = std::make_shared<Bus>("SFX");
     buses["Music"] = std::make_shared<Bus>("Music");
     // Includes buses and reverbs created before (re-)initialization
@@ -138,17 +149,20 @@ public:
       if (!reverb->Init(engineHandle, reverbSend, buses["Master"].get()))
         ORPHEUS_WARN("Cannot restart reverb bus: " << reverb->GetName());
     hdrMixer.SetSampleRate(static_cast<float>(engine.getBackendSamplerate()));
-    // Attach HDR filter to engine for loudness metering
-    engine.setGlobalFilter(0, hdrFilter.get());
+    engine.setGlobalFilter(0, &loadBegin);
+    engine.setGlobalFilter(1, hdrFilter.get()); // also meters the loudness
+    engine.setGlobalFilter(7, &loadEnd);
   }
 
-  Status FinishNativeInit(SoLoud::result r) {
+  // `device`: false when the caller pulls the audio itself
+  Status FinishNativeInit(SoLoud::result r, bool device) {
     if (r != SoLoud::SO_NO_ERROR) {
       ORPHEUS_ERROR("SoLoud init failed with code: " << r);
       return Error(ErrorCode::EngineInitFailed,
                    "SoLoud init failed with code: " + std::to_string(r));
     }
     InitSubsystems();
+    engine.setGlobalFilter(6, device ? &deviceOrder : nullptr);
     ORPHEUS_INFO("Orpheus audio engine initialized");
     return Ok();
   }
@@ -288,8 +302,13 @@ public:
 
   // -1 (left) to 1 (right) from where the listener is facing.
   static float ComputePan(const Voice &voice, const Listener &l) {
+    return ComputeDirection(voice, l).x;
+  }
+
+  // x: left to right, y: front to back, z: down to up; each -1 to 1.
+  static Vector3 ComputeDirection(const Voice &voice, const Listener &l) {
     if (!voice.spatial)
-      return 0.0f;
+      return {0, 0, 0};
     const AcousticVector toVoice{voice.position.x - l.posX,
                                  voice.position.y - l.posY,
                                  voice.position.z - l.posZ};
@@ -300,8 +319,65 @@ public:
             .Normalized();
     // Within one unit, blend to the center: a sound that passes through the
     // listener should not jump from one ear to the other.
-    return std::clamp(toVoice.Dot(right) / (std::max)(1.0f, toVoice.Length()),
-                      -1.0f, 1.0f);
+    const float scale = 1.0f / (std::max)(1.0f, toVoice.Length());
+    const auto along = [&](const AcousticVector &axis) {
+      return std::clamp(toVoice.Dot(axis) * scale, -1.0f, 1.0f);
+    };
+    return {along(right),
+            -along(AcousticVector{l.forwardX, l.forwardY, l.forwardZ}
+                       .Normalized()),
+            along(AcousticVector{l.upX, l.upY, l.upZ}.Normalized())};
+  }
+
+  SpeakerLayout Layout() {
+    return GetLayoutFromChannels(static_cast<int>(engine.getBackendChannels()));
+  }
+
+  // Speakers of a sound before the user's own settings.
+  SpeakerGains AutomaticSpeakers(AudioHandle handle, const Vector3 &direction,
+                                 bool spatial) {
+    const auto channels = engine.getBackendChannels();
+    const auto source = Detail::SourceChannels(engine, handle);
+    if (spatial && source <= 2 && channels > 2)
+      return SurroundPanner::CalculateGains(direction.x, direction.y,
+                                            direction.z, Layout());
+    // SoLoud's own pan law. Mono output has no sides to pan to.
+    const float pan = channels == 1 ? 0.0f : direction.x;
+    const float angle = (pan + 1.0f) * 0.78539816f;
+    return Detail::FrontSpeakers(source, channels, std::cos(angle),
+                                 std::sin(angle));
+  }
+
+  void ApplySpeakers(AudioHandle handle, const VoiceSpeakers &chosen,
+                     const Vector3 &direction, bool spatial) {
+    SpeakerGains speakers = chosen.custom
+                                ? chosen.gains
+                                : AutomaticSpeakers(handle, direction, spatial);
+    if (engine.getBackendChannels() >= 6) {
+      SurroundPanner::ApplyCenterBias(speakers, chosen.centerBias);
+      if (chosen.lfe >= 0.0f)
+        LFERouter::ApplyLFE(speakers, chosen.lfe, Layout());
+    }
+    Detail::SetSpeakers(engine, handle, speakers);
+  }
+
+  // `handle` is a voice ID, or a handle from PlayEventDirect().
+  template <typename F> void ChangeSpeakers(AudioHandle handle, F &&change) {
+    for (size_t i = 0; i < voicePool.GetVoiceCount(); ++i) {
+      Voice *voice = voicePool.GetVoiceAt(i);
+      if (voice->IsStopped() || voice->id != handle)
+        continue;
+      change(voice->speakers);
+      if (voice->handle != 0)
+        ApplySpeakers(voice->handle, voice->speakers,
+                      ComputeDirection(*voice, GetListener()), voice->spatial);
+      return;
+    }
+    if (!IsInitialized() || !engine.isValidVoiceHandle(handle))
+      return;
+    auto &speakers = directSpeakers[handle];
+    change(speakers);
+    ApplySpeakers(handle, speakers, {0, 0, 0}, false);
   }
 
   // Volume and tone of a voice from the paths that reach the listener.
@@ -345,7 +421,11 @@ public:
         voice.occlusionVolume * voice.rayGain;
     // Before the gain: SoLoud skips the volume ramp only for paused voices
     // whose volume is set, so a new sound starts at the right pan.
-    engine.setPan(voice.handle, ComputePan(voice, listener));
+    if (engine.getBackendChannels() == 2 && !voice.speakers.custom)
+      engine.setPan(voice.handle, ComputePan(voice, listener));
+    else
+      ApplySpeakers(voice.handle, voice.speakers,
+                    ComputeDirection(voice, listener), voice.spatial);
     for (auto &[_, bus] : buses) {
       if (bus->SetHandleGain(voice.handle, gain)) {
         bus->SetHandleReverb(voice.handle, voice.spatial);
@@ -415,10 +495,13 @@ AudioManager::~AudioManager() { Shutdown(); }
 AudioManager::AudioManager(AudioManager &&) noexcept = default;
 AudioManager &AudioManager::operator=(AudioManager &&) noexcept = default;
 
-Status AudioManager::Init() {
+Status AudioManager::Init(SpeakerLayout layout) {
   ORPHEUS_DEBUG("Initializing SoLoud engine");
 
 #ifdef __EMSCRIPTEN__
+  if (layout != SpeakerLayout::Stereo)
+    ORPHEUS_WARN("Only stereo output is supported on the web");
+
   // ── Web: use the custom AudioWorklet backend (async) ─────────────────────
   //
   // SoLoud requires postinit_internal() to be called BEFORE buses are played
@@ -457,14 +540,36 @@ Status AudioManager::Init() {
 
 #else
   // ── Native: synchronous init via default SoLoud backend ──────────────────
-  return pImpl->FinishNativeInit(pImpl->engine.init());
+  // Only miniaudio opens other layouts, and it would play the rear pair of a
+  // quad layout from a center and a rear center speaker.
+  if (layout != SpeakerLayout::Stereo) {
+    SoLoud::result r = SoLoud::NOT_IMPLEMENTED;
+    if (layout != SpeakerLayout::Quad)
+      r = pImpl->engine.init(SoLoud::Soloud::CLIP_ROUNDOFF,
+                             SoLoud::Soloud::MINIAUDIO, SoLoud::Soloud::AUTO,
+                             SoLoud::Soloud::AUTO, GetChannelCount(layout));
+    if (r == SoLoud::SO_NO_ERROR)
+      return pImpl->FinishNativeInit(r, true);
+    ORPHEUS_WARN("Cannot open " << GetChannelCount(layout)
+                                << " output channels; using stereo");
+  }
+#ifdef __APPLE__
+  // Prefer the system's own backend for stereo
+  if (pImpl->engine.init(SoLoud::Soloud::CLIP_ROUNDOFF,
+                         SoLoud::Soloud::COREAUDIO) == SoLoud::SO_NO_ERROR)
+    return pImpl->FinishNativeInit(SoLoud::SO_NO_ERROR, true);
+#endif
+  return pImpl->FinishNativeInit(pImpl->engine.init(), true);
 #endif
 }
 
-Status AudioManager::InitHeadless(uint32_t sampleRate, uint32_t bufferSize) {
+Status AudioManager::InitHeadless(uint32_t sampleRate, uint32_t bufferSize,
+                                  SpeakerLayout layout) {
   return pImpl->FinishNativeInit(
       pImpl->engine.init(SoLoud::Soloud::CLIP_ROUNDOFF,
-                         SoLoud::Soloud::NULLDRIVER, sampleRate, bufferSize, 2));
+                         SoLoud::Soloud::NULLDRIVER, sampleRate, bufferSize,
+                         GetChannelCount(layout)),
+      false);
 }
 
 void AudioManager::Shutdown() {
@@ -624,6 +729,11 @@ void AudioManager::Update(float dt) {
   // Update interactive music
   pImpl->musicManager->Update(dt);
   pImpl->event.Update();
+  for (auto it = pImpl->directSpeakers.begin();
+       it != pImpl->directSpeakers.end();)
+    it = pImpl->engine.isValidVoiceHandle(it->first)
+             ? std::next(it)
+             : pImpl->directSpeakers.erase(it);
 
   // Last, so this frame's zone, snapshot, duck and voice changes all apply.
   for (auto &[_, bus] : pImpl->buses)
@@ -1186,20 +1296,29 @@ void AudioManager::UpdateMixZones(const Vector3 &listenerPos) {
 }
 
 void AudioManager::UpdateReverbZones(const Vector3 &listenerPos) {
-  // Track total influence per reverb bus
-  std::unordered_map<std::string, float> busInfluence;
-
-  // Update all reverb zones and accumulate influence
+  // Highest priority first
+  std::map<uint8_t, std::vector<ReverbZone *>, std::greater<>> byPriority;
   for (auto &zone : pImpl->reverbZones) {
-    float influence = zone->Update(listenerPos);
-    if (influence > 0.0f) {
-      const std::string &busName = zone->GetReverbBusName();
-      // Use max influence (priority-based would be more complex)
-      if (busInfluence.count(busName) == 0 ||
-          influence > busInfluence[busName]) {
-        busInfluence[busName] = influence;
-      }
+    zone->Update(listenerPos);
+    byPriority[zone->GetPriority()].push_back(zone.get());
+  }
+
+  // Each priority leaves the lower ones only what it does not cover itself, so
+  // walking into a more important zone crossfades to its reverb. Zones of equal
+  // priority play together; on the same bus the strongest one counts.
+  std::unordered_map<std::string, float> busInfluence;
+  float remaining = 1.0f;
+  for (const auto &[_, zones] : byPriority) {
+    std::unordered_map<std::string, float> strongest;
+    float covered = 0.0f;
+    for (const ReverbZone *zone : zones) {
+      float &influence = strongest[zone->GetReverbBusName()];
+      influence = (std::max)(influence, zone->GetInfluence());
+      covered = (std::max)(covered, influence);
     }
+    for (const auto &[busName, influence] : strongest)
+      busInfluence[busName] += influence * remaining;
+    remaining *= 1.0f - covered;
   }
 
   // Buses without a zone stay at the level the user gave them
@@ -1349,16 +1468,14 @@ AudioStats AudioManager::GetStats() const {
       static_cast<uint32_t>(pImpl->engine.getBackendBufferSize());
   stats.channels = static_cast<uint32_t>(pImpl->engine.getBackendChannels());
 
-  // CPU usage estimate (based on active voice ratio)
-  // This is a rough estimate; real CPU measurement would need platform-specific
-  // code
-  if (stats.maxVoices > 0) {
-    stats.cpuUsage =
-        (static_cast<float>(stats.activeVoices) / stats.maxVoices) * 100.0f;
-  }
+  stats.cpuUsage = pImpl->mixLoad.GetPercent();
 
-  // Memory estimate (rough: ~64KB per active voice for typical audio buffers)
-  stats.memoryUsed = stats.activeVoices * 65536;
+  // Decoded sounds and impulse responses
+  stats.memoryUsed = pImpl->event.GetMemoryUsage();
+  if (pImpl->musicManager)
+    stats.memoryUsed += pImpl->musicManager->GetMemoryUsage();
+  for (const auto &[_, reverb] : pImpl->convolutionReverbs)
+    stats.memoryUsed += reverb->GetMemoryUsage();
 
   return stats;
 }
@@ -1526,38 +1643,27 @@ float AudioManager::GetTruePeakDB() const {
 // =============================================================================
 
 SpeakerLayout AudioManager::GetSpeakerLayout() const {
-  unsigned int channels = pImpl->engine.getBackendChannels();
-  return GetLayoutFromChannels(static_cast<int>(channels));
+  return pImpl->Layout();
 }
 
 void AudioManager::SetVoiceSurroundGains(AudioHandle handle,
                                          const SpeakerGains &gains) {
-  // SoLoud setPanAbsolute: L, R, LB, RB, C, S (for 5.1)
-  // Our layout: FL, FR, C, LFE, SL, SR
-  pImpl->engine.setPanAbsolute(handle,
-                               gains.gains[0],  // Front Left
-                               gains.gains[1],  // Front Right
-                               gains.gains[4],  // Surround Left (as LB)
-                               gains.gains[5],  // Surround Right (as RB)
-                               gains.gains[2],  // Center
-                               gains.gains[3]); // LFE (as S)
+  pImpl->ChangeSpeakers(handle, [&](VoiceSpeakers &speakers) {
+    speakers.custom = true;
+    speakers.gains = gains;
+  });
 }
 
 void AudioManager::SetVoiceLFEGain(AudioHandle handle, float lfeGain) {
-  // Set pan with only LFE active
-  // This is a simplified approach - full implementation would modify existing
-  // gains
-  (void)handle;
-  (void)lfeGain;
-  // Note: SoLoud doesn't have direct per-channel volume control post-pan
-  // LFE routing requires combining with setPanAbsolute in SetVoiceSurroundGains
+  pImpl->ChangeSpeakers(handle, [&](VoiceSpeakers &speakers) {
+    speakers.lfe = std::clamp(lfeGain, 0.0f, 1.0f);
+  });
 }
 
 void AudioManager::SetVoiceCenterBias(AudioHandle handle, float centerBias) {
-  (void)handle;
-  (void)centerBias;
-  // Note: Center bias is applied through SurroundPanner::ApplyCenterBias
-  // before calling SetVoiceSurroundGains
+  pImpl->ChangeSpeakers(handle, [&](VoiceSpeakers &speakers) {
+    speakers.centerBias = std::clamp(centerBias, 0.0f, 1.0f);
+  });
 }
 
 // =============================================================================

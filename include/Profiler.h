@@ -22,8 +22,10 @@ struct AudioStats {
   uint32_t virtualVoices = 0; ///< Virtualized voices
   uint32_t totalVoices = 0;   ///< Total tracked voices
   uint32_t maxVoices = 0;     ///< Maximum voice limit
-  float cpuUsage = 0.0f;      ///< Estimated CPU usage (0-100%)
-  size_t memoryUsed = 0;      ///< Estimated memory usage in bytes
+  float cpuUsage = 0.0f;      ///< Time spent mixing, in percent of the
+                              ///< time available; dropouts near 100
+  size_t memoryUsed = 0;      ///< Bytes of decoded sounds and impulse
+                              ///< responses; streams are not included
   uint32_t sampleRate = 0;    ///< Engine sample rate
   uint32_t bufferSize = 0;    ///< Buffer size in samples
   uint32_t channels = 0;      ///< Number of output channels

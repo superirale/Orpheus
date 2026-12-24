@@ -20,12 +20,14 @@ struct LoadedSound {
       reader = std::move(other.reader);
       source = std::move(other.source);
       length = other.length;
+      bytes = other.bytes;
     }
     return *this;
   }
   std::shared_ptr<SoLoud::File> reader;
   std::shared_ptr<SoLoud::AudioSource> source;
   double length = 0; // seconds
+  std::size_t bytes = 0; // decoded samples in memory; 0 when streaming
 };
 Result<LoadedSound> LoadSound(const std::string &path, bool stream,
                               const ResourceProvider &provider);

@@ -12,7 +12,7 @@ The main entry point for all audio operations.
 
 | Method | Description |
 |--------|-------------|
-| `Status Init()` | Initialize the audio engine. Returns `Ok()` on success, `Error` on failure. |
+| `Status Init(SpeakerLayout layout = Stereo)` | Initialize the audio engine. Returns `Ok()` on success, `Error` on failure. See [Surround Audio](#surround-audio) for other layouts. |
 | `Status InitHeadless(uint32_t sampleRate = 44100, uint32_t bufferSize = 512)` | Initialize without an audio device, for tests, servers or offline rendering. Pull audio with SoLoud's `mix()`. Needs SoLoud's null driver. |
 | `void Shutdown()` | Deinitialize the audio engine. |
 | `void Update(float dt)` | Call every frame to update 3D audio, buses, and zones. |
@@ -338,27 +338,40 @@ float lufs = audio.GetShortTermLUFS();
 
 ## Surround Audio
 
-5.1/7.1 speaker layout support with VBAP panning and LFE routing.
+5.1/7.1 speaker layout support with VBAP panning and LFE routing. Output is stereo unless you ask for more:
+
+```cpp
+audio.Init(SpeakerLayout::Surround51); // or Surround71, Mono
+```
+
+- Positional sounds use the speakers around the listener automatically. 2D sounds and music play from the front left and right, unless the file has surround channels of its own. Reverbs play from every speaker except the center and LFE.
+- If the device has fewer speakers, the system mixes the output down, so 5.1 is safe to request on stereo headphones.
+- Where the layout cannot be opened, output falls back to stereo with a warning: always on Android and the web, and for `Quad`, which only works with `InitHeadless()`. `GetSpeakerLayout()` tells what you got.
+- Stereo files played at a position lose the channel facing away; use mono files for positional sounds.
+
+The methods below override the automatic panning of one voice. They take the voice ID from `PlayEvent()` or the handle from `PlayEventDirect()`, and last until the voice ends.
 
 | Method | Description |
 |--------|-------------|
-| `SpeakerLayout GetSpeakerLayout() const` | Get detected speaker layout. |
-| `void SetVoiceSurroundGains(handle, gains)` | Set per-speaker gains. |
-| `void SetVoiceLFEGain(handle, float)` | Set LFE level (explicit routing). |
-| `void SetVoiceCenterBias(handle, float)` | Apply center channel emphasis. |
+| `SpeakerLayout GetSpeakerLayout() const` | Get the layout sounds are mixed for. |
+| `void SetVoiceSurroundGains(handle, gains)` | Choose the speakers instead of using the position. Distance still applies. |
+| `void SetVoiceLFEGain(handle, float)` | Set LFE level (explicit routing). 5.1/7.1 only. |
+| `void SetVoiceCenterBias(handle, float)` | Move sound from the front speakers to the center one. 5.1/7.1 only. |
 
 ```cpp
 // Calculate VBAP gains for 3D position
+// x: left to right, y: front to back, each -1 to 1
+SpeakerLayout layout = audio.GetSpeakerLayout();
 SpeakerGains gains = SurroundPanner::CalculateGains(x, y, z, layout);
 
-// Apply center bias for dialogue
+// Apply center bias for dialogue (5.1/7.1 gains only)
 SurroundPanner::ApplyCenterBias(gains, 0.5f);
 
 // Set explicit LFE (LFE is intentional, never automatic)
 LFERouter::ApplyLFE(gains, 0.8f, layout);
 
 // Apply to voice
-audio.SetVoiceSurroundGains(handle, gains);
+audio.SetVoiceSurroundGains(voiceID, gains);
 ```
 
 ---
@@ -516,7 +529,7 @@ Reverb zones define spatial regions where reverb influence fades in/out based on
 
 - **innerRadius**: Full reverb influence at this distance
 - **outerRadius**: Zero influence beyond this distance
-- **priority**: Stored, but not used yet: overlapping zones of a reverb bus use the strongest influence
+- **priority**: Where zones overlap, a higher priority replaces lower ones, crossfading between its outer and inner radius. Zones of equal priority play together
 
 The influence scales the wet level of the reverb bus. A reverb bus without any zone always plays at its wet level.
 
@@ -961,8 +974,8 @@ Query real-time audio engine statistics.
 | `virtualVoices` | `uint32_t` | Virtualized voices |
 | `totalVoices` | `uint32_t` | Total tracked voices |
 | `maxVoices` | `uint32_t` | Maximum voice limit |
-| `cpuUsage` | `float` | Estimated CPU usage (0-100%) |
-| `memoryUsed` | `size_t` | Estimated memory in bytes |
+| `cpuUsage` | `float` | Time the audio thread spends mixing, in percent of the time available. Averaged over the last quarter second of audio; expect dropouts near 100 |
+| `memoryUsed` | `size_t` | Decoded sounds and impulse responses in bytes. Streamed files and engine buffers are not included |
 | `sampleRate` | `uint32_t` | Engine sample rate |
 | `bufferSize` | `uint32_t` | Buffer size in samples |
 | `channels` | `uint32_t` | Output channels |
