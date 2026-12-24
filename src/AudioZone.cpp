@@ -1,5 +1,7 @@
 #include "../include/AudioZone.h"
 
+#include <utility>
+
 namespace Orpheus {
 
 AudioZone::AudioZone(const std::string &eventName, const Vector3 &position,
@@ -27,8 +29,7 @@ AudioZone::AudioZone(const std::string &eventName, const Vector3 &position,
       m_FadeInTime(fadeIn), m_FadeOutTime(fadeOut) {}
 
 void AudioZone::Update(const Vector3 &listenerPos) {
-  float dist = Distance(listenerPos, m_Position);
-  float vol = ComputeVolume(dist);
+  float vol = GetComputedVolume(listenerPos);
   bool isActive = (vol > 0.0f);
 
   if (isActive) {
@@ -76,7 +77,18 @@ void AudioZone::SetRadii(float inner, float outer) {
   m_OuterRadius = outer;
 }
 
+void AudioZone::SetShape(std::shared_ptr<const ZoneShape> shape) {
+  m_Shape = std::move(shape);
+  m_ShapeOrigin = m_Position;
+}
+
 float AudioZone::GetComputedVolume(const Vector3 &listenerPos) const {
+  if (m_Shape) {
+    const Vector3 point{listenerPos.x - m_Position.x + m_ShapeOrigin.x,
+                        listenerPos.y - m_Position.y + m_ShapeOrigin.y,
+                        listenerPos.z - m_Position.z + m_ShapeOrigin.z};
+    return 1.0f - m_Shape->GetDistance(point);
+  }
   float dist = Distance(listenerPos, m_Position);
   return ComputeVolumeFromDist(dist);
 }
@@ -115,10 +127,6 @@ float AudioZone::Distance(const Vector3 &a, const Vector3 &b) const {
   float dy = a.y - b.y;
   float dz = a.z - b.z;
   return sqrtf(dx * dx + dy * dy + dz * dz);
-}
-
-float AudioZone::ComputeVolume(float dist) {
-  return ComputeVolumeFromDist(dist);
 }
 
 float AudioZone::ComputeVolumeFromDist(float dist) const {

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include "Types.h"
@@ -42,9 +43,9 @@ public:
   [[nodiscard]] virtual bool Contains(const Vector3 &point) const = 0;
 
   /**
-   * @brief Get distance from point to shape boundary.
+   * @brief Get how far a point is through the fade area.
    * @param point World position.
-   * @return 0 if inside, positive distance if outside.
+   * @return 0 inside the core, 1 at or beyond the outer edge.
    */
   [[nodiscard]] virtual float GetDistance(const Vector3 &point) const = 0;
 
@@ -74,7 +75,7 @@ public:
       return 0.0f; // Full volume zone
     }
     if (dist >= m_OuterRadius) {
-      return dist - m_OuterRadius;
+      return 1.0f;
     }
     // Normalized distance within fade zone (0-1)
     return (dist - m_InnerRadius) / (m_OuterRadius - m_InnerRadius);

@@ -9,123 +9,121 @@
 
 #include <algorithm>
 #include <cmath>
-#include <deque>
+#include <cstddef>
+#include <vector>
 
 namespace Orpheus {
 
 /**
  * @brief K-weighting filter for LUFS measurement.
  *
- * Implements the two-stage filter from ITU-R BS.1770:
- * Stage 1: High-shelf boost at ~1500Hz
+ * Implements the two-stage filter from ITU-R BS.1770 for any sample rate:
+ * Stage 1: High-shelf boost at ~1700Hz
  * Stage 2: High-pass filter at ~38Hz
  */
 class KWeightingFilter {
 public:
   explicit KWeightingFilter(float sampleRate = 44100.0f) {
-    // Pre-computed coefficients for 44.1kHz (simplified)
-    // Stage 1: High-shelf +4dB @ 1500Hz
-    m_A1[0] = 1.0f;
-    m_A1[1] = -1.69065929318241f;
-    m_A1[2] = 0.73248077421585f;
-    m_B1[0] = 1.53512485958697f;
-    m_B1[1] = -2.69169618940638f;
-    m_B1[2] = 1.19839281085285f;
-
-    // Stage 2: High-pass ~38Hz
-    m_A2[0] = 1.0f;
-    m_A2[1] = -1.99004745483398f;
-    m_A2[2] = 0.99007225036621f;
-    m_B2[0] = 1.0f;
-    m_B2[1] = -2.0f;
-    m_B2[2] = 1.0f;
-
-    Reset();
+    constexpr double kPi = 3.14159265358979323846;
+    {
+      const double k = std::tan(kPi * 1681.974450955533 / sampleRate);
+      const double q = 0.7071752369554196;
+      const double vh = std::pow(10.0, 3.999843853973347 / 20.0);
+      const double vb = std::pow(vh, 0.4996667741545416);
+      const double a0 = 1.0 + k / q + k * k;
+      m_Shelf.b0 = (vh + vb * k / q + k * k) / a0;
+      m_Shelf.b1 = 2.0 * (k * k - vh) / a0;
+      m_Shelf.b2 = (vh - vb * k / q + k * k) / a0;
+      m_Shelf.a1 = 2.0 * (k * k - 1.0) / a0;
+      m_Shelf.a2 = (1.0 - k / q + k * k) / a0;
+    }
+    {
+      const double k = std::tan(kPi * 38.13547087602444 / sampleRate);
+      const double q = 0.5003270373238773;
+      const double a0 = 1.0 + k / q + k * k;
+      m_HighPass.b0 = 1.0;
+      m_HighPass.b1 = -2.0;
+      m_HighPass.b2 = 1.0;
+      m_HighPass.a1 = 2.0 * (k * k - 1.0) / a0;
+      m_HighPass.a2 = (1.0 - k / q + k * k) / a0;
+    }
   }
 
   float Process(float sample) {
-    // Stage 1
-    float y1 = m_B1[0] * sample + m_B1[1] * m_X1[0] + m_B1[2] * m_X1[1] -
-               m_A1[1] * m_Y1[0] - m_A1[2] * m_Y1[1];
-    m_X1[1] = m_X1[0];
-    m_X1[0] = sample;
-    m_Y1[1] = m_Y1[0];
-    m_Y1[0] = y1;
-
-    // Stage 2
-    float y2 = m_B2[0] * y1 + m_B2[1] * m_X2[0] + m_B2[2] * m_X2[1] -
-               m_A2[1] * m_Y2[0] - m_A2[2] * m_Y2[1];
-    m_X2[1] = m_X2[0];
-    m_X2[0] = y1;
-    m_Y2[1] = m_Y2[0];
-    m_Y2[0] = y2;
-
-    return y2;
+    return static_cast<float>(m_HighPass.Process(m_Shelf.Process(sample)));
   }
 
   void Reset() {
-    m_X1[0] = m_X1[1] = 0.0f;
-    m_Y1[0] = m_Y1[1] = 0.0f;
-    m_X2[0] = m_X2[1] = 0.0f;
-    m_Y2[0] = m_Y2[1] = 0.0f;
+    m_Shelf.x1 = m_Shelf.x2 = m_Shelf.y1 = m_Shelf.y2 = 0.0;
+    m_HighPass.x1 = m_HighPass.x2 = m_HighPass.y1 = m_HighPass.y2 = 0.0;
   }
 
 private:
-  float m_A1[3], m_B1[3]; // Stage 1 coefficients
-  float m_A2[3], m_B2[3]; // Stage 2 coefficients
-  float m_X1[2], m_Y1[2]; // Stage 1 state
-  float m_X2[2], m_Y2[2]; // Stage 2 state
+  struct Biquad {
+    double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
+    double x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+    double Process(double x) {
+      const double y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+      x2 = x1;
+      x1 = x;
+      y2 = y1;
+      y1 = y;
+      return y;
+    }
+  };
+  Biquad m_Shelf, m_HighPass;
 };
 
 /**
  * @brief LUFS loudness analyzer (ITU-R BS.1770).
  *
- * Measures loudness using K-weighted filtering and gated measurement.
+ * Measures K-weighted loudness summed over all channels. The integrated value
+ * is not gated.
  */
 class LoudnessAnalyzer {
 public:
   explicit LoudnessAnalyzer(float sampleRate = 44100.0f)
-      : m_SampleRate(sampleRate), m_Filter(sampleRate) {
-    m_MomentaryWindow = static_cast<size_t>(sampleRate * 0.4f); // 400ms
-    m_ShortTermWindow = static_cast<size_t>(sampleRate * 3.0f); // 3s
-    m_BlockSize = static_cast<size_t>(sampleRate * 0.1f);       // 100ms blocks
+      : m_SampleRate(sampleRate),
+        m_MomentaryWindow(static_cast<size_t>(sampleRate * 0.4f)), // 400ms
+        m_History(static_cast<size_t>(sampleRate * 3.0f)) {}       // 3s
+
+  /**
+   * @brief Process one channel of samples.
+   */
+  void Process(const float *samples, size_t numSamples) {
+    ProcessPlanar(samples, numSamples, 1);
   }
 
   /**
-   * @brief Process samples and update loudness measurements.
+   * @brief Process several channels, stored one after another.
    */
-  void Process(const float *samples, size_t numSamples) {
+  void ProcessPlanar(const float *buffer, size_t numSamples,
+                     size_t numChannels) {
+    while (m_Filters.size() < numChannels) {
+      m_Filters.emplace_back(m_SampleRate);
+    }
     for (size_t i = 0; i < numSamples; ++i) {
-      float filtered = m_Filter.Process(samples[i]);
-      float squared = filtered * filtered;
-
-      m_MomentarySum += squared;
-      m_ShortTermSum += squared;
-      m_IntegratedSum += squared;
-      m_MomentaryCount++;
-      m_ShortTermCount++;
-      m_IntegratedCount++;
-
-      // Store for windowed measurements
-      m_MomentaryBuffer.push_back(squared);
-      if (m_MomentaryBuffer.size() > m_MomentaryWindow) {
-        m_MomentarySum -= m_MomentaryBuffer.front();
-        m_MomentaryBuffer.pop_front();
-        m_MomentaryCount--;
+      float power = 0.0f;
+      for (size_t c = 0; c < numChannels; ++c) {
+        const float sample = buffer[c * numSamples + i];
+        const float filtered = m_Filters[c].Process(sample);
+        power += ChannelWeight(c, numChannels) * filtered * filtered;
+        m_TruePeak = (std::max)(m_TruePeak, std::abs(sample));
       }
 
-      m_ShortTermBuffer.push_back(squared);
-      if (m_ShortTermBuffer.size() > m_ShortTermWindow) {
-        m_ShortTermSum -= m_ShortTermBuffer.front();
-        m_ShortTermBuffer.pop_front();
-        m_ShortTermCount--;
+      const size_t size = m_History.size();
+      if (m_Count >= size) {
+        m_ShortTermSum -= m_History[m_Next];
       }
-
-      // Track true peak
-      float absSample = std::abs(samples[i]);
-      if (absSample > m_TruePeak) {
-        m_TruePeak = absSample;
+      if (m_Count >= m_MomentaryWindow) {
+        m_MomentarySum -= m_History[(m_Next + size - m_MomentaryWindow) % size];
       }
+      m_History[m_Next] = power;
+      m_Next = (m_Next + 1) % size;
+      ++m_Count;
+      m_MomentarySum += power;
+      m_ShortTermSum += power;
+      m_IntegratedSum += power;
     }
   }
 
@@ -133,34 +131,25 @@ public:
    * @brief Get momentary loudness (400ms window).
    */
   [[nodiscard]] float GetMomentaryLUFS() const {
-    if (m_MomentaryCount == 0)
-      return -70.0f;
-    float meanSquare = m_MomentarySum / static_cast<float>(m_MomentaryCount);
-    return MeanSquareToLUFS(meanSquare);
+    return ToLUFS(m_MomentarySum, (std::min)(m_Count, m_MomentaryWindow));
   }
 
   /**
    * @brief Get short-term loudness (3 second window).
    */
   [[nodiscard]] float GetShortTermLUFS() const {
-    if (m_ShortTermCount == 0)
-      return -70.0f;
-    float meanSquare = m_ShortTermSum / static_cast<float>(m_ShortTermCount);
-    return MeanSquareToLUFS(meanSquare);
+    return ToLUFS(m_ShortTermSum, (std::min)(m_Count, m_History.size()));
   }
 
   /**
    * @brief Get integrated loudness (full measurement).
    */
   [[nodiscard]] float GetIntegratedLUFS() const {
-    if (m_IntegratedCount == 0)
-      return -70.0f;
-    float meanSquare = m_IntegratedSum / static_cast<float>(m_IntegratedCount);
-    return MeanSquareToLUFS(meanSquare);
+    return ToLUFS(m_IntegratedSum, m_Count);
   }
 
   /**
-   * @brief Get true peak level in dB.
+   * @brief Get the highest sample level so far in dB.
    */
   [[nodiscard]] float GetTruePeakDB() const {
     if (m_TruePeak <= 0.0f)
@@ -171,37 +160,32 @@ public:
   /**
    * @brief Reset all measurements.
    */
-  void Reset() {
-    m_Filter.Reset();
-    m_MomentaryBuffer.clear();
-    m_ShortTermBuffer.clear();
-    m_MomentarySum = m_ShortTermSum = m_IntegratedSum = 0.0f;
-    m_MomentaryCount = m_ShortTermCount = m_IntegratedCount = 0;
-    m_TruePeak = 0.0f;
-  }
+  void Reset() { *this = LoudnessAnalyzer(m_SampleRate); }
 
 private:
-  static float MeanSquareToLUFS(float ms) {
-    if (ms <= 0.0f)
+  // 5.1/7.1 order: FL, FR, C, LFE, surrounds
+  static float ChannelWeight(size_t channel, size_t numChannels) {
+    if (numChannels < 6 || channel < 3)
+      return 1.0f;
+    return channel == 3 ? 0.0f : 1.41f;
+  }
+
+  static float ToLUFS(double sum, size_t count) {
+    if (count == 0 || sum <= 0.0)
       return -70.0f;
-    return -0.691f + 10.0f * std::log10(ms);
+    return (std::max)(-70.0f, static_cast<float>(
+                                  -0.691 + 10.0 * std::log10(sum / count)));
   }
 
   float m_SampleRate;
-  KWeightingFilter m_Filter;
   size_t m_MomentaryWindow;
-  size_t m_ShortTermWindow;
-  size_t m_BlockSize;
-
-  std::deque<float> m_MomentaryBuffer;
-  std::deque<float> m_ShortTermBuffer;
-
-  float m_MomentarySum = 0.0f;
-  float m_ShortTermSum = 0.0f;
-  float m_IntegratedSum = 0.0f;
-  size_t m_MomentaryCount = 0;
-  size_t m_ShortTermCount = 0;
-  size_t m_IntegratedCount = 0;
+  std::vector<float> m_History; ///< Power of the last 3 seconds
+  std::vector<KWeightingFilter> m_Filters;
+  size_t m_Next = 0;
+  size_t m_Count = 0;
+  double m_MomentarySum = 0.0;
+  double m_ShortTermSum = 0.0;
+  double m_IntegratedSum = 0.0;
   float m_TruePeak = 0.0f;
 };
 
@@ -235,36 +219,51 @@ public:
   void SetMaxGain(float db) { m_MaxGainDB = std::abs(db); }
 
   /**
-   * @brief Process samples with loudness normalization.
+   * @brief Restart the measurement for another sample rate.
+   */
+  void SetSampleRate(float sampleRate) {
+    m_SampleRate = sampleRate;
+    m_Analyzer = LoudnessAnalyzer(sampleRate);
+    m_CurrentGainDB = 0.0f;
+  }
+
+  /**
+   * @brief Process one channel with loudness normalization.
    */
   void Process(float *samples, size_t numSamples) {
-    m_Analyzer.Process(samples, numSamples);
+    ProcessPlanar(samples, numSamples, 1);
+  }
 
-    if (!m_Enabled)
+  /**
+   * @brief Process several channels with the same loudness normalization.
+   * @param buffer Channels stored one after another, numSamples each.
+   */
+  void ProcessPlanar(float *buffer, size_t numSamples, size_t numChannels) {
+    m_Analyzer.ProcessPlanar(buffer, numSamples, numChannels);
+
+    if (!m_Enabled || numSamples == 0)
       return;
 
-    float currentLUFS = m_Analyzer.GetShortTermLUFS();
-    if (currentLUFS < -60.0f)
-      return; // Too quiet to measure
+    // Hold the gain while the input is too quiet to measure
+    const float currentLUFS = m_Analyzer.GetShortTermLUFS();
+    const float from = DbToLinear(m_CurrentGainDB);
+    if (currentLUFS >= -60.0f) {
+      const float targetGain =
+          std::clamp(m_TargetLUFS - currentLUFS, -m_MaxGainDB, m_MaxGainDB);
+      // Smooth gain changes over 100ms, whatever the block size
+      const float alpha = 1.0f - std::exp(-static_cast<float>(numSamples) /
+                                          (m_SampleRate * 0.1f));
+      m_CurrentGainDB += alpha * (targetGain - m_CurrentGainDB);
+    }
 
-    // Calculate needed gain adjustment
-    float targetGain = m_TargetLUFS - currentLUFS;
-    targetGain = std::clamp(targetGain, -m_MaxGainDB, m_MaxGainDB);
-
-    // Smooth gain changes
-    float alpha = 1.0f - std::exp(-1.0f / (m_SampleRate * 0.1f)); // 100ms
-    m_CurrentGainDB = m_CurrentGainDB + alpha * (targetGain - m_CurrentGainDB);
-
-    // Apply gain
-    float linearGain = std::pow(10.0f, m_CurrentGainDB / 20.0f);
-    for (size_t i = 0; i < numSamples; ++i) {
-      samples[i] *= linearGain;
-
-      // Soft clip to prevent distortion
-      if (samples[i] > 1.0f) {
-        samples[i] = 1.0f - std::exp(1.0f - samples[i]);
-      } else if (samples[i] < -1.0f) {
-        samples[i] = -1.0f + std::exp(-1.0f - samples[i]);
+    const float step =
+        (DbToLinear(m_CurrentGainDB) - from) / static_cast<float>(numSamples);
+    for (size_t c = 0; c < numChannels; ++c) {
+      float gain = from;
+      for (size_t i = 0; i < numSamples; ++i) {
+        gain += step;
+        float &sample = buffer[c * numSamples + i];
+        sample = SoftClip(sample * gain);
       }
     }
   }
@@ -296,6 +295,19 @@ public:
   }
 
 private:
+  static float DbToLinear(float db) { return std::pow(10.0f, db / 20.0f); }
+
+  // Transparent up to the knee, then bends smoothly towards 1.0
+  static float SoftClip(float sample) {
+    constexpr float kKnee = 0.8f;
+    const float level = std::abs(sample);
+    if (level <= kKnee)
+      return sample;
+    return std::copysign(
+        kKnee + (1.0f - kKnee) * std::tanh((level - kKnee) / (1.0f - kKnee)),
+        sample);
+  }
+
   LoudnessAnalyzer m_Analyzer;
   float m_SampleRate;
   float m_TargetLUFS = -14.0f; // Spotify/YouTube standard

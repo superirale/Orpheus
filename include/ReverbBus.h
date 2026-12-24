@@ -17,6 +17,10 @@ namespace Orpheus {
 
 // Forward declaration for PIMPL
 struct ReverbBusImpl;
+class Bus;
+namespace Detail {
+class ReverbSend;
+}
 
 /**
  * @brief Preset reverb configurations.
@@ -66,10 +70,27 @@ public:
 
   /**
    * @brief Initialize the reverb bus with the audio engine.
+   *
+   * Without a send the bus runs but receives no sound.
    * @param engine Native engine handle.
+   * @param send The positional sounds to reverberate.
+   * @param output Bus to play into, or nullptr for the engine output.
    * @return true if initialization succeeded.
    */
-  [[nodiscard]] bool Init(NativeEngineHandle engine);
+  [[nodiscard]] bool Init(NativeEngineHandle engine,
+                          std::shared_ptr<Detail::ReverbSend> send = nullptr,
+                          Bus *output = nullptr);
+
+  /**
+   * @brief Stop and forget the engine. Called by AudioManager on shutdown.
+   */
+  void Shutdown();
+
+  /**
+   * @brief Scale the wet level by how far the listener is into a reverb zone.
+   * @param influence 0.0 (outside) to 1.0 (fully inside, the default).
+   */
+  void SetZoneInfluence(float influence);
 
   /**
    * @brief Apply a reverb preset.
@@ -79,7 +100,7 @@ public:
 
   /**
    * @brief Set all reverb parameters at once.
-   * @param wet Wet/dry mix (0.0-1.0).
+   * @param wet Level of the reverb added to the dry sound (0.0-1.0).
    * @param roomSize Room size (0.0-1.0).
    * @param damp High frequency damping (0.0-1.0).
    * @param width Stereo width (0.0-1.0).
@@ -87,7 +108,7 @@ public:
   void SetParams(float wet, float roomSize, float damp, float width);
 
   /**
-   * @brief Set the wet/dry mix.
+   * @brief Set the level of the reverb added to the dry sound.
    * @param wet Wet level (0.0-1.0).
    * @param fadeTime Fade transition time in seconds.
    */
@@ -144,11 +165,10 @@ public:
   [[nodiscard]] AudioHandle GetBusHandle() const;
 
   /**
-   * @brief Send audio to this reverb bus.
-   * @param engine Native engine handle.
-   * @param audioHandle Handle of the audio to send.
-   * @param sendLevel Send level (0.0-1.0).
+   * @brief Has no effect: AudioManager sends positional sounds to every reverb.
+   * @deprecated Use Bus::SetHandleReverb() to choose what feeds the reverbs.
    */
+  [[deprecated("has no effect; use Bus::SetHandleReverb()")]]
   void SendToReverb(NativeEngineHandle engine, AudioHandle audioHandle,
                     float sendLevel);
 

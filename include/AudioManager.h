@@ -438,14 +438,15 @@ public:
   /**
    * @brief Create a convolution reverb with an impulse response.
    * @param name Unique name for this reverb.
-   * @param irPath Path to the impulse response WAV file.
-   * @return true if created successfully.
+   * @param irPath Path to the impulse response audio file.
+   * @return true if created successfully; false before Init() or if the file
+   * cannot be loaded.
    */
   bool CreateConvolutionReverb(const std::string &name,
                                const std::string &irPath);
 
   /**
-   * @brief Set the wet/dry mix for a convolution reverb.
+   * @brief Set the level a convolution reverb adds to the dry sound.
    * @param name Reverb name.
    * @param wet Wet level (0.0-1.0).
    */

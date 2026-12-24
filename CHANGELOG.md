@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `AudioManager::InitHeadless()` for running without an audio device, and mixing tests that use it.
 - `AudioManager::SetVoicePosition()`, which was documented but missing.
+- Positional sounds pan left and right with the listener's position and orientation.
+- Opus events and decoding with `-DORPHEUS_ENABLE_OPUS=ON` (needs opusfile).
+- CI builds and runs a small project against the installed package.
 
 ### Changed
 - `PlayEvent(name)` without a position is now 2D. `PlayEvent(name, position)` fades with distance up to `maxDistance`; pass a position to keep occlusion and Doppler.
@@ -17,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `MusicManager` playback goes through the `Music` bus, or the event's own bus if it names another one.
 - `ResetEventVolume()` resets the event's bus to 1.0, because event volume is now applied separately.
 - `CreateBus()` keeps an existing bus instead of replacing it.
+- Buses are now real SoLoud buses that play into `Master`, so `Bus` volume and effects act on the bus's mixed signal.
+- Positional sounds feed every reverb bus and enabled convolution reverb. Zones scale a reverb bus's own wet level instead of a fixed 0.8, and only for buses that have a zone.
+- `CreateConvolutionReverb()` fails before `Init()` and for files that cannot be loaded.
+- `ReverbBus::SendToReverb()`, which never did anything, is deprecated.
+- Up to `SetMaxVoices()` voices are really mixed; SoLoud used to stop at 16.
 - `SoundBank.h` no longer includes nlohmann/json, so users of the library don't need it.
 
 ### Fixed
@@ -27,6 +35,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reused voices no longer inherit velocity or markers from the previous sound.
 - A voice whose slot is stolen stops sounding instead of playing on past the voice limit.
 - Mix zones blend their snapshot by distance, and their fades finish in the configured time.
+- A stolen sound resumes where it would be by then instead of restarting, and ends silently if it would be over. Sounds out of earshot free their voice slot.
+- Bus compressors and limiters process audio; they had no effect.
+- Reverb buses are audible; nothing was ever sent to them. Snapshots apply their reverb settings.
+- Convolution reverb loads the given impulse response instead of a synthetic one, and is audible.
+- Ray tracing affects positional voices, gives repeatable results, and no longer drops rays that pass the listener on their way out of the scene.
+- Box and polygon zones use their real shape instead of a sphere around it.
+- HDR processes every channel, measures loudness correctly at any sample rate, adapts in 100 ms as intended, and no longer cuts out on peaks above full scale.
+- The Vorbis decoder returns the file's audio instead of silence, and `CreateDecoder()` recognizes `.opus`.
+- Occlusion queries run for every voice at the configured rate instead of for one voice at a time.
+- Playlists in `Random` mode with a start delay no longer always begin with the first sound.
 - `UnbindRTPC()` no longer breaks other bindings.
 - `Update()` before `Init()` does nothing instead of crashing.
 - The installed CMake package works: all headers are installed and `find_package(Orpheus)` finds its targets.
