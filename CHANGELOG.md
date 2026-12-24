@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.10] - 2026-12-24
+
 ### Added
 - `AudioManager::InitHeadless()` for running without an audio device, and mixing tests that use it.
 - `AudioManager::SetVoicePosition()`, which was documented but missing.
@@ -30,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ReverbBus::SendToReverb()`, which never did anything, is deprecated.
 - Up to `SetMaxVoices()` voices are really mixed; SoLoud used to stop at 16.
 - `SoundBank.h` no longer includes nlohmann/json, so users of the library don't need it.
+- **macOS**: programs that link the prebuilt library without CMake also need `-framework CoreFoundation -framework AudioUnit`, besides CoreAudio and AudioToolbox.
 
 ### Fixed
 - `SetVoiceSurroundGains()` reaches the center, LFE and surround speakers, and is no longer undone by the next `Update()` for positional sounds. `SetVoiceLFEGain()` and `SetVoiceCenterBias()` work. All three accept voice IDs from `PlayEvent()`.
