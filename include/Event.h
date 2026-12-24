@@ -61,19 +61,21 @@ public:
    */
   void SetBusRouter(BusRouterCallback router);
   void SetResourceProvider(ResourceProvider provider);
-  Result<AudioHandle> TryPlay(const std::string& eventName, const std::string& busName = "Master");
-  Result<AudioHandle> TryPlayFromEvent(const std::string& path, const EventDescriptor& descriptor);
+  // An empty busName uses the event's own bus. With startPaused the caller must
+  // unpause the returned handle once it has finished setting it up.
+  Result<AudioHandle> TryPlay(const std::string& eventName, const std::string& busName = "", bool startPaused = false);
+  Result<AudioHandle> TryPlayFromEvent(const std::string& path, const EventDescriptor& descriptor, bool startPaused = false);
   void Update(); // releases finished sources/readers; called by AudioManager
   void StopAll();
 
   /**
    * @brief Play an audio event.
    * @param eventName Name of the registered event.
-   * @param busName Name of the bus to route to (default: "Master").
+   * @param busName Name of the bus to route to (default: the event's own bus).
    * @return Handle to the playing audio, or 0 on failure.
    */
   [[nodiscard]] AudioHandle Play(const std::string &eventName,
-                                 const std::string &busName = "Master");
+                                 const std::string &busName = "");
 
   /**
    * @brief Play a specific sound file using settings from an event descriptor.

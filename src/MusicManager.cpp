@@ -14,6 +14,16 @@
 
 namespace Orpheus {
 
+namespace {
+struct MusicSound {
+  Detail::PlayingSound playing;
+  float gain = 1.0f;
+  float stopFrom = 0.0f; // gain when Stop() began fading this sound
+  float stopElapsed = 0.0f;
+  float stopDuration = 0.0f; // > 0 while fading out after Stop()
+};
+} // namespace
+
 // PIMPL implementation struct
 struct MusicManagerImpl {
   SoLoud::Soloud *engine = nullptr;
@@ -42,12 +52,37 @@ struct MusicManagerImpl {
   std::function<void(int)> beatCallback;
 
   // Store active sounds
-  std::vector<Detail::PlayingSound> activeSounds;
+  std::vector<MusicSound> activeSounds;
   ResourceProvider provider;
   std::optional<Error> lastError;
 
   MusicManagerImpl(SoLoud::Soloud *eng, SoundBank &bk)
       : engine(eng), bank(&bk) {}
+
+  std::function<void(AudioHandle, const std::string &)> router;
+  std::function<void(AudioHandle, float)> gainSetter;
+
+  void SetGain(MusicSound &sound, float gain) {
+    sound.gain = gain;
+    if (gainSetter)
+      gainSetter(sound.playing.handle, gain);
+    else
+      engine->setVolume(sound.playing.handle, gain);
+  }
+  void SetGain(AudioHandle handle, float gain) {
+    for (auto &sound : activeSounds)
+      if (sound.playing.handle == handle)
+        SetGain(sound, gain);
+  }
+  // Takes ownership of a paused sound, routes it and makes it audible.
+  void Start(AudioHandle handle, Detail::LoadedSound loaded,
+             const std::string &bus, float gain) {
+    if (router)
+      router(handle, bus.empty() || bus == "Master" ? "Music" : bus);
+    activeSounds.push_back({{handle, std::move(loaded)}});
+    SetGain(activeSounds.back(), gain);
+    engine->setPause(handle, false);
+  }
 };
 
 MusicManager::MusicManager(NativeEngineHandle engine, SoundBank &bank)
@@ -67,6 +102,12 @@ void MusicManager::SetBeatsPerBar(int beats) { m_Impl->beatsPerBar = beats; }
 
 void MusicManager::SetResourceProvider(ResourceProvider provider) {
   m_Impl->provider = std::move(provider);
+}
+void MusicManager::SetMixer(
+    std::function<void(AudioHandle, const std::string &)> router,
+    std::function<void(AudioHandle, float)> setGain) {
+  m_Impl->router = std::move(router);
+  m_Impl->gainSetter = std::move(setGain);
 }
 std::optional<Error> MusicManager::GetLastError() const {
   return m_Impl->lastError;
@@ -91,7 +132,7 @@ Status MusicManager::TryPlaySegment(const std::string &segment,
   sound.source->setLooping(true);
   // Load and start the new track before altering the audible track. A failed
   // resource/decoder must not interrupt the current music or its crossfade.
-  const auto next = m_Impl->engine->play(*sound.source);
+  const auto next = m_Impl->engine->play(*sound.source, -1.0f, 0.0f, true);
   if (!next)
     return fail(Error(ErrorCode::PlaybackFailed,
                       "Cannot play music '" + event.Value().path + "'"));
@@ -99,18 +140,19 @@ Status MusicManager::TryPlaySegment(const std::string &segment,
     m_Impl->engine->stop(m_Impl->fadingOutHandle);
   m_Impl->fadingOutHandle = 0;
   m_Impl->fadeDuration = 0;
+  float startGain = 1;
   if (m_Impl->currentHandle && fadeTime > 0) {
     m_Impl->fadingOutHandle = m_Impl->currentHandle;
     m_Impl->fadeDuration = fadeTime;
     m_Impl->fadeProgress = 0;
-    m_Impl->engine->setVolume(next, 0);
+    startGain = 0;
   } else if (m_Impl->currentHandle) {
     m_Impl->engine->stop(m_Impl->currentHandle);
   }
   m_Impl->currentHandle = next;
   m_Impl->currentVolume = 1;
   m_Impl->currentSegment = segment;
-  m_Impl->activeSounds.push_back({next, std::move(sound)});
+  m_Impl->Start(next, std::move(sound), event.Value().bus, startGain);
   m_Impl->lastError.reset();
   return Ok();
 }
@@ -145,12 +187,11 @@ Status MusicManager::TryPlayStinger(const std::string &stinger, float volume) {
   if (!loaded)
     return fail(loaded.GetError());
   auto sound = std::move(loaded.Value());
-  const auto handle = m_Impl->engine->play(*sound.source);
+  const auto handle = m_Impl->engine->play(*sound.source, -1.0f, 0.0f, true);
   if (!handle)
     return fail(Error(ErrorCode::PlaybackFailed,
                       "Cannot play stinger '" + event.Value().path + "'"));
-  m_Impl->engine->setVolume(handle, volume);
-  m_Impl->activeSounds.push_back({handle, std::move(sound)});
+  m_Impl->Start(handle, std::move(sound), event.Value().bus, volume);
   m_Impl->lastError.reset();
   return Ok();
 }
@@ -167,10 +208,12 @@ void MusicManager::Stop(float fadeTime) {
   // to stop. Update must not restore its volume after this explicit stop.
   for (auto &sound : m_Impl->activeSounds) {
     if (fadeTime > 0) {
-      m_Impl->engine->fadeVolume(sound.handle, 0, fadeTime);
-      m_Impl->engine->scheduleStop(sound.handle, fadeTime);
+      sound.stopFrom = sound.gain;
+      sound.stopElapsed = 0;
+      sound.stopDuration = fadeTime;
+      m_Impl->engine->scheduleStop(sound.playing.handle, fadeTime);
     } else {
-      m_Impl->engine->stop(sound.handle);
+      m_Impl->engine->stop(sound.playing.handle);
     }
   }
   if (fadeTime <= 0)
@@ -188,9 +231,16 @@ void MusicManager::Update(float dt) {
   sounds.erase(std::remove_if(sounds.begin(), sounds.end(),
                               [&](const auto &sound) {
                                 return !m_Impl->engine->isValidVoiceHandle(
-                                    sound.handle);
+                                    sound.playing.handle);
                               }),
                sounds.end());
+  for (auto &sound : sounds) {
+    if (sound.stopDuration > 0) {
+      sound.stopElapsed += dt;
+      const float t = std::min(sound.stopElapsed / sound.stopDuration, 1.0f);
+      m_Impl->SetGain(sound, sound.stopFrom * (1.0f - t));
+    }
+  }
   const int previousBeat = m_Impl->lastBeat;
   // Update beat position
   float beatsPerSecond = m_Impl->bpm / 60.0f;
@@ -209,12 +259,12 @@ void MusicManager::Update(float dt) {
     float t = std::min(m_Impl->fadeProgress / m_Impl->fadeDuration, 1.0f);
 
     // Fade out old
-    m_Impl->engine->setVolume(m_Impl->fadingOutHandle,
-                              (1.0f - t) * m_Impl->currentVolume);
+    m_Impl->SetGain(m_Impl->fadingOutHandle,
+                    (1.0f - t) * m_Impl->currentVolume);
     // Fade in new
     if (m_Impl->currentHandle != 0) {
-      m_Impl->engine->setVolume(m_Impl->currentHandle,
-                                t * m_Impl->currentVolume);
+      m_Impl->SetGain(m_Impl->currentHandle,
+                      t * m_Impl->currentVolume);
     }
 
     // Complete crossfade

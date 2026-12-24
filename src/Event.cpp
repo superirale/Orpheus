@@ -78,17 +78,20 @@ void AudioEvent::StopAll() {
 }
 
 Result<AudioHandle> AudioEvent::TryPlay(const std::string &name,
-                                        const std::string &bus) {
+                                        const std::string &bus,
+                                        bool startPaused) {
   auto event = m_Impl->bank->FindEvent(name);
   if (!event)
     return event.GetError();
   auto descriptor = event.Value();
-  descriptor.bus = bus;
-  return TryPlayFromEvent(descriptor.path, descriptor);
+  if (!bus.empty())
+    descriptor.bus = bus;
+  return TryPlayFromEvent(descriptor.path, descriptor, startPaused);
 }
 
 Result<AudioHandle> AudioEvent::TryPlayFromEvent(const std::string &path,
-                                                 const EventDescriptor &ed) {
+                                                 const EventDescriptor &ed,
+                                                 bool startPaused) {
   if (!m_Impl->engine)
     return Error(ErrorCode::NotInitialized, "Audio engine is not initialized");
   Update();
@@ -97,7 +100,7 @@ Result<AudioHandle> AudioEvent::TryPlayFromEvent(const std::string &path,
     return loaded.GetError();
   auto sound = std::move(loaded.Value());
   sound.source->setFilter(0, &m_Impl->occlusionFilter);
-  const auto handle = m_Impl->engine->play(*sound.source);
+  const auto handle = m_Impl->engine->play(*sound.source, -1.0f, 0.0f, true);
   if (!handle)
     return Error(ErrorCode::PlaybackFailed, "Cannot play audio '" + path + "'");
   m_Impl->engine->setVolume(handle, RandomFloat(ed.volumeMin, ed.volumeMax));
@@ -106,6 +109,8 @@ Result<AudioHandle> AudioEvent::TryPlayFromEvent(const std::string &path,
   m_Impl->activeSounds.push_back({handle, std::move(sound)});
   if (m_Impl->busRouter)
     m_Impl->busRouter(handle, ed.bus.empty() ? "Master" : ed.bus);
+  if (!startPaused)
+    m_Impl->engine->setPause(handle, false);
   return handle;
 }
 

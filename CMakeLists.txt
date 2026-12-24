@@ -10,6 +10,9 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Defines CMAKE_INSTALL_*DIR, used by targets below as well as by install()
+include(GNUInstallDirs)
+
 # Export compile commands for IDE integration
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -284,6 +287,8 @@ set(ORPHEUS_HEADERS
 # Create the library
 add_library(orpheus ${ORPHEUS_SOURCES} ${ORPHEUS_HEADERS})
 add_library(Orpheus::orpheus ALIAS orpheus)
+# The public headers need C++17, so consumers must inherit it
+target_compile_features(orpheus PUBLIC cxx_std_17)
 
 # Prevent min/max macro conflicts on Windows
 if(WIN32)
@@ -294,7 +299,8 @@ endif()
 target_include_directories(orpheus 
     PUBLIC 
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/orpheus>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
 )
@@ -464,8 +470,6 @@ endif()
 # -----------------------------------------------------------------------------
 # Installation
 # -----------------------------------------------------------------------------
-include(GNUInstallDirs)
-
 # Install targets - include soloud_fetched if we built it
 if(SOLOUD_FETCHED)
     install(TARGETS orpheus soloud_fetched
@@ -488,8 +492,9 @@ else()
     )
 endif()
 
-install(FILES ${ORPHEUS_HEADERS}
+install(DIRECTORY include/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/orpheus
+    FILES_MATCHING PATTERN "*.h"
 )
 
 install(EXPORT OrpheusTargets

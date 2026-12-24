@@ -118,7 +118,8 @@ public:
   /**
    * @brief Apply DSP effects to a playing voice.
    *
-   * Sets filter and volume based on calculated occlusion.
+   * Sets the low-pass filter only. The volume part is Voice::occlusionVolume,
+   * which AudioManager combines with the other gains on the voice's bus.
    * @param engine Native engine handle.
    * @param voice The voice to apply effects to.
    */

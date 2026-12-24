@@ -91,6 +91,10 @@ public:
   Status TryPlaySegment(const std::string& segment, float fadeTime = 0.5f);
   Status TryPlayStinger(const std::string& stinger, float volume = 1.0f);
   void SetResourceProvider(ResourceProvider provider);
+  // Routes music to buses; without it volumes go straight to the engine.
+  // Segments use their event's bus, or "Music" if that is unset or "Master".
+  void SetMixer(std::function<void(AudioHandle, const std::string&)> router,
+                std::function<void(AudioHandle, float)> setGain);
   // Last synchronous or queued loading failure; cleared by a successful load.
   std::optional<Error> GetLastError() const;
 

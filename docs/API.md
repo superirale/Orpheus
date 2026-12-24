@@ -13,6 +13,7 @@ The main entry point for all audio operations.
 | Method | Description |
 |--------|-------------|
 | `Status Init()` | Initialize the audio engine. Returns `Ok()` on success, `Error` on failure. |
+| `Status InitHeadless(uint32_t sampleRate = 44100, uint32_t bufferSize = 512)` | Initialize without an audio device, for tests, servers or offline rendering. Pull audio with SoLoud's `mix()`. Needs SoLoud's null driver. |
 | `void Shutdown()` | Deinitialize the audio engine. |
 | `void Update(float dt)` | Call every frame to update 3D audio, buses, and zones. |
 
@@ -23,7 +24,9 @@ The main entry point for all audio operations.
 | `void RegisterEvent(const EventDescriptor& ed)` | Register an event using a struct. |
 | `Status RegisterEvent(const std::string& jsonString)` | Register an event from a JSON string. |
 | `Status LoadEventsFromFile(const std::string& jsonPath)` | Load multiple events from a JSON file. |
-| `Result<VoiceID> PlayEvent(const std::string& name)` | Play a registered event. Returns a voice ID on success. |
+| `Result<VoiceID> PlayEvent(const std::string& name)` | Play a registered event in 2D: no distance fade, occlusion or Doppler. Returns a voice ID on success. |
+| `Result<VoiceID> PlayEvent(const std::string& name, Vector3 position)` | Play a registered event in the world. It fades to silence at `maxDistance`. |
+| `void SetVoicePosition(VoiceID id, const Vector3& position)` | Move a playing voice. |
 
 **EventDescriptor struct:**
 ```cpp
@@ -296,6 +299,12 @@ struct CompressorSettings {
 
 **Default buses:** `Master`, `SFX`, `Music`
 
+**How volume is calculated:** `event volume × distance × occlusion × bus volume × ducking × Master volume`. For zones and music, the zone or music fade replaces distance and occlusion.
+
+- Events play on the bus named in their descriptor. An empty or unknown bus means `Master`.
+- `MusicManager` segments and stingers use their event's bus, or `Music` if it is unset or `Master`.
+- Buses rewrite the volume of their sounds on every `Update()`, so change volumes through buses instead of SoLoud's `setVolume()`.
+
 ---
 
 ## HDR Audio
@@ -423,7 +432,7 @@ Save and restore bus mix states with smooth fade transitions.
 | `void SetSnapshotBusVolume(const std::string& snap, const std::string& bus, float volume)` | Set a bus volume in a snapshot. |
 | `Status ApplySnapshot(const std::string& name, float fadeSeconds = 0.3f)` | Apply a snapshot with fade. Returns `Error` if not found. |
 | `void ResetBusVolumes(float fadeSeconds = 0.3f)` | Reset all buses to 1.0 with fade. |
-| `void ResetEventVolume(const std::string& eventName, float fadeSeconds = 0.3f)` | Reset bus to event's `volumeMin` with fade. |
+| `void ResetEventVolume(const std::string& eventName, float fadeSeconds = 0.3f)` | Restore an event to its own volume by resetting its bus to 1.0 with fade. |
 
 **Example:**
 ```cpp
@@ -618,7 +627,7 @@ Automatically reduce the volume of one bus when audio is playing on another (e.g
 |-----------|---------|-------------|
 | `targetBus` | - | Bus to duck (e.g., "Music") |
 | `sidechainBus` | - | Bus that triggers ducking (e.g., "Dialogue") |
-| `duckLevel` | 0.3 | Target volume when ducked (0.0-1.0) |
+| `duckLevel` | 0.3 | Multiplier on the target bus's volume when ducked (0.0-1.0) |
 | `attackTime` | 0.1s | Fade down time |
 | `releaseTime` | 0.5s | Fade up time |
 | `holdTime` | 0.1s | Hold ducked level after sidechain stops |
@@ -703,7 +712,7 @@ Velocity-based pitch shift for moving 3D sounds.
 - Sounds approaching the listener have higher pitch
 - Sounds receding from the listener have lower pitch
 - Formula: `pitch = speedOfSound / (speedOfSound + relativeVelocity)`
-- Pitch clamped to 0.5x – 2.0x range
+- The Doppler factor is clamped to 0.5x – 2.0x and multiplies the event's own pitch
 
 ### Example
 

@@ -127,6 +127,16 @@ public:
   Status Init();
 
   /**
+   * @brief Initialize without opening an audio device.
+   *
+   * Nothing is audible; the caller pulls audio with SoLoud's mix() through
+   * GetNativeEngine(). Intended for tests, servers and offline rendering.
+   * Requires a SoLoud built with the null driver (WITH_NULL).
+   * @return Status indicating success or error.
+   */
+  Status InitHeadless(uint32_t sampleRate = 44100, uint32_t bufferSize = 512);
+
+  /**
    * @brief Shutdown the audio engine.
    */
   void Shutdown();
@@ -143,13 +153,30 @@ public:
   /// @{
 
   /**
-   * @brief Play a registered audio event.
+   * @brief Play a registered audio event in 2D (music, UI, narration).
+   *
+   * Distance attenuation, occlusion and Doppler do not apply.
    * @param name Event name.
-   * @param position 3D position (default: origin).
    * @return Result containing VoiceID or error.
    */
-  Result<VoiceID> PlayEvent(const std::string &name,
-                            Vector3 position = {0, 0, 0});
+  Result<VoiceID> PlayEvent(const std::string &name);
+
+  /**
+   * @brief Play a registered audio event at a position in the world.
+   *
+   * Volume fades to silence at the event's maxDistance from the listener.
+   * @param name Event name.
+   * @param position 3D position.
+   * @return Result containing VoiceID or error.
+   */
+  Result<VoiceID> PlayEvent(const std::string &name, Vector3 position);
+
+  /**
+   * @brief Move a playing voice. A voice started in 2D becomes positional.
+   * @param id Voice ID.
+   * @param position New 3D position.
+   */
+  void SetVoicePosition(VoiceID id, const Vector3 &position);
 
   /**
    * @brief Play an event directly and return its handle.
@@ -597,7 +624,7 @@ public:
   void ResetBusVolumes(float fadeSeconds = 0.3f);
 
   /**
-   * @brief Reset a specific event's volume.
+   * @brief Restore an event to its own volume by resetting its bus to 1.0.
    * @param eventName Event name.
    * @param fadeSeconds Fade transition time.
    */
@@ -976,6 +1003,8 @@ public:
   /// @}
 
 private:
+  Result<VoiceID> PlayVoice(const std::string &name, const Vector3 &position,
+                            bool spatial);
   void UpdateMixZones(const Vector3 &listenerPos);
   void UpdateReverbZones(const Vector3 &listenerPos);
 

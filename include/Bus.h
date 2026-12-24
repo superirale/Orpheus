@@ -58,16 +58,50 @@ public:
 
   /**
    * @brief Route an audio handle through this bus.
+   *
+   * The handle's current engine volume is captured as its source volume. From
+   * then on the bus is the only writer of the handle's volume, which is always
+   * source volume * handle gain * bus volume * duck gain * parent gain.
    * @param engine Native engine handle.
    * @param h Audio handle to route.
    */
   void AddHandle(NativeEngineHandle engine, AudioHandle h);
 
   /**
-   * @brief Update bus state (volume fading).
-   * @param dt Delta time in seconds.
+   * @brief Set the per-handle gain (distance, occlusion, zone or music fade).
+   * @param h Audio handle previously routed with AddHandle().
+   * @param gain Gain multiplier (1.0 = unchanged).
+   * @return false if the handle is not routed through this bus.
    */
-  void Update(float dt);
+  bool SetHandleGain(AudioHandle h, float gain);
+
+  /**
+   * @brief Check whether any routed handle is still playing.
+   */
+  [[nodiscard]] bool HasActiveHandles() const;
+
+  /**
+   * @brief Advance volume fades and apply the final volume to every handle.
+   * @param dt Delta time in seconds.
+   * @param parentGain Output gain of the parent bus (1.0 = no parent).
+   */
+  void Update(float dt, float parentGain = 1.0f);
+
+  /**
+   * @brief Set the ducking multiplier. Independent of the bus volume, so
+   * ducking never overwrites volumes set by the user or by snapshots.
+   */
+  void SetDuckGain(float gain);
+
+  /**
+   * @brief Get the ducking multiplier (1.0 = not ducked).
+   */
+  [[nodiscard]] float GetDuckGain() const;
+
+  /**
+   * @brief Get bus volume * duck gain, excluding any parent bus.
+   */
+  [[nodiscard]] float GetOutputGain() const;
 
   /**
    * @brief Set the bus volume immediately.

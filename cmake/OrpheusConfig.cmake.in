@@ -2,15 +2,12 @@
 
 include(CMakeFindDependencyMacro)
 
-# Try to find SoLoud dependency
-find_dependency(soloud CONFIG QUIET)
-if(NOT soloud_FOUND)
-    find_package(PkgConfig QUIET)
-    if(PkgConfig_FOUND)
-        pkg_check_modules(SOLOUD QUIET soloud)
-    endif()
+# Only needed when Orpheus was built against a SoLoud CMake package. A fetched
+# SoLoud is exported with Orpheus; other system builds link it by path.
+if("@soloud_FOUND@")
+    find_dependency(soloud CONFIG)
 endif()
 
-include("${CMAKE_CURRENT_LIST_DIR}/GoldenLyreTargets.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/OrpheusTargets.cmake")
 
-check_required_components(GoldenLyre)
+check_required_components(Orpheus)
