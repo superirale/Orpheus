@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(Orpheus 
-    VERSION 0.0.10
+    VERSION 0.0.11
     DESCRIPTION "Audio management library built on SoLoud"
     LANGUAGES C CXX
 )

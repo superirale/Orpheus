@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.11] - 2026-12-24
+
+### Fixed
+- **Windows**: The release package contains `orpheus.lib` again; it was missing from 0.0.9 and 0.0.10. A release now fails instead of publishing a package without it.
+
 ## [0.0.10] - 2026-12-24
 
 ### Added

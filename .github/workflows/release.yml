@@ -202,8 +202,8 @@ jobs:
           mkdir dist\include dist\lib
           xcopy /E /I include dist\include
           REM Merge SoLoud into Orpheus using lib.exe from VS
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          lib /OUT:dist\lib\orpheus.lib build\Release\orpheus.lib build\Release\soloud_fetched.lib
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          lib /OUT:dist\lib\orpheus.lib build\Release\orpheus.lib build\Release\soloud_fetched.lib || exit /b 1
           copy README.md dist\
           copy CHANGELOG.md dist\
           if exist LICENSE (copy LICENSE dist\) else (echo MIT > dist\LICENSE)
