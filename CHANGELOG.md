@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.13] - 2026-12-31
+
+### Fixed
+- **Web**: Audio no longer freezes the page once it starts. The mix-load meter timed each block with `std::chrono::steady_clock`, which terminates the program in an AudioWorklet (it has no `performance.now()`, so `CLOCK_MONOTONIC` fails). The audio thread then died holding SoLoud's mutex, and the next `AudioManager::Update()` waited on it forever. The web meter now uses `emscripten_get_now()`, which falls back to `Date.now()` there.
+
 ## [0.0.12] - 2026-12-24
 
 ### Added

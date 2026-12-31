@@ -4,8 +4,12 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#endif
 #include <soloud.h>
 #include <soloud_bus.h>
 
@@ -19,13 +23,13 @@ public:
     if (m_Running)
       return;
     m_Running = true;
-    m_Start = Clock::now();
+    m_Start = NowSeconds();
   }
   void End(unsigned int samples, float sampleRate) {
     if (!m_Running)
       return;
     m_Running = false;
-    m_Spent += std::chrono::duration<double>(Clock::now() - m_Start).count();
+    m_Spent += std::max(0.0, NowSeconds() - m_Start);
     m_Mixed += samples / static_cast<double>(sampleRate);
     if (m_Mixed < 0.25)
       return;
@@ -36,8 +40,21 @@ public:
   float GetPercent() const { return m_Percent; }
 
 private:
-  using Clock = std::chrono::steady_clock;
-  Clock::time_point m_Start;
+  static double NowSeconds() {
+#ifdef __EMSCRIPTEN__
+    // The web audio thread is an AudioWorklet, which has no performance.now():
+    // there CLOCK_MONOTONIC fails and steady_clock::now() terminates the
+    // program. emscripten_get_now() falls back to Date.now(), whose 1 ms steps
+    // still average out over the quarter second each percentage covers; the
+    // max() above absorbs it going backwards.
+    return emscripten_get_now() / 1000.0;
+#else
+    return std::chrono::duration<double>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+#endif
+  }
+  double m_Start = 0;
   bool m_Running = false;
   double m_Spent = 0, m_Mixed = 0;
   std::atomic<float> m_Percent{0.0f};
